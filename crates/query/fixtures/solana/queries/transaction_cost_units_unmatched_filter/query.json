@@ -1,0 +1,17 @@
+{
+  "type": "solana",
+  "fromBlock": 0,
+  "fields": {
+    "transaction": {
+      "transactionIndex": true,
+      "costUnits": true
+    }
+  },
+  "transactions": [
+    {
+      "feePayer": [
+        "11111111111111111111111111111111"
+      ]
+    }
+  ]
+}
