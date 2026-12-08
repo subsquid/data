@@ -6,6 +6,10 @@
 
 use std::{collections::BTreeMap, sync::Mutex};
 
+use arrow::{
+    array::{Array, ArrayRef, AsArray},
+    util::display::array_value_to_string
+};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sqd_data::{
@@ -103,32 +107,36 @@ fn address(seed: u64) -> String {
     format!("0x{seed:040x}")
 }
 
+fn evm_header() -> Value {
+    json!({
+        "number": 20_000_000,
+        "hash": hex(1),
+        "parentHash": hex(0),
+        "timestamp": 1_760_000_000,
+        "transactionsRoot": hex(2),
+        "receiptsRoot": hex(3),
+        "stateRoot": hex(4),
+        "logsBloom": "0x00",
+        "sha3Uncles": hex(5),
+        "extraData": "0x1234",
+        "miner": address(1),
+        "size": 1234,
+        "gasLimit": "0x1c9c380",
+        "gasUsed": "0x5208",
+        "withdrawals": [{
+            "address": address(2),
+            "amount": "0x1",
+            "index": "0x2",
+            "validatorIndex": "0x3"
+        }],
+        "uncles": [hex(6)]
+    })
+}
+
 #[test]
 fn evm_real_schema_is_lossless() {
     let block: evm::Block = parse(json!({
-        "header": {
-            "number": 20_000_000,
-            "hash": hex(1),
-            "parentHash": hex(0),
-            "timestamp": 1_760_000_000,
-            "transactionsRoot": hex(2),
-            "receiptsRoot": hex(3),
-            "stateRoot": hex(4),
-            "logsBloom": "0x00",
-            "sha3Uncles": hex(5),
-            "extraData": "0x1234",
-            "miner": address(1),
-            "size": 1234,
-            "gasLimit": "0x1c9c380",
-            "gasUsed": "0x5208",
-            "withdrawals": [{
-                "address": address(2),
-                "amount": "0x1",
-                "index": "0x2",
-                "validatorIndex": "0x3"
-            }],
-            "uncles": [hex(6)]
-        },
+        "header": evm_header(),
         "transactions": [
             {
                 "transactionIndex": 0,
@@ -659,5 +667,81 @@ fn hyperliquid_replica_commands_real_schema_is_lossless() {
         HyperliquidReplicaCmdsChunkBuilder::new(),
         block,
         &[("blocks", 1), ("actions", 4)]
+    );
+}
+
+#[test]
+fn evm_tempo_configurable_account_signatures_are_stored() {
+    let rlp = "0xf8d894cb5b1b4aac606ffe21b8d03bc08765170c72cfae";
+    let tempo_tx = |index: u64, signature: Value, extra: Value| {
+        let mut tx = json!({
+            "transactionIndex": index,
+            "hash": hex(100 + index),
+            "nonce": index,
+            "from": address(100 + index),
+            "type": 118,
+            "gas": "0x8000",
+            "calls": [{"to": address(11), "value": "0x0", "input": "0x"}],
+            "signature": signature,
+            "cumulativeGasUsed": "0x8000",
+            "gasUsed": "0x8000",
+            "logsBloom": "0x00",
+            "status": 1
+        });
+        tx.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        tx
+    };
+    let block_json = json!({
+        "header": evm_header(),
+        "transactions": [
+            tempo_tx(0, json!(rlp), json!({
+                "aaAuthorizationList": [{"chainId": "0x1", "address": address(14), "nonce": 3, "signature": rlp}]
+            })),
+            tempo_tx(1, json!({"userAddress": address(13), "version": "v2", "signature": rlp}), json!({
+                "keyAuthorization": {"chainId": "0x1", "keyType": "secp256k1", "keyId": hex(25), "signature": rlp}
+            })),
+            tempo_tx(2, json!({"type": "secp256k1", "r": hex(23), "s": hex(24), "yParity": 1}), json!({}))
+        ]
+    });
+
+    let mut builder = EvmChunkBuilder::new();
+    builder.push(&parse::<evm::Block>(block_json)).unwrap();
+    let mut chunk = builder.prepare_in_memory().unwrap();
+    let transactions = chunk.get_mut("transactions").unwrap().read_record_batch(0, 3).unwrap();
+
+    let field = |array: &ArrayRef, name: &str| array.as_struct().column_by_name(name).unwrap().clone();
+    let value =
+        |array: &ArrayRef, row: usize| (!array.is_null(row)).then(|| array_value_to_string(array, row).unwrap());
+
+    let signature = transactions.column_by_name("signature").unwrap().clone();
+    let primitive = field(&signature, "primitive");
+    let sig_type = field(&primitive, "sig_type");
+    let configurable_account = field(&primitive, "configurable_account");
+    let user_address = field(&signature, "user_address");
+
+    assert_eq!(value(&sig_type, 0).as_deref(), Some("configurableAccount"));
+    assert_eq!(value(&configurable_account, 0).as_deref(), Some(rlp));
+    assert_eq!(value(&user_address, 0), None);
+
+    assert_eq!(value(&sig_type, 1).as_deref(), Some("configurableAccount"));
+    assert_eq!(value(&configurable_account, 1).as_deref(), Some(rlp));
+    assert_eq!(value(&user_address, 1), Some(address(13)));
+
+    assert_eq!(value(&sig_type, 2).as_deref(), Some("secp256k1"));
+    assert_eq!(value(&configurable_account, 2), None);
+
+    let key_authorization = transactions.column_by_name("key_authorization").unwrap().clone();
+    let key_signature = field(&key_authorization, "signature");
+    assert_eq!(
+        value(&field(&key_signature, "configurable_account"), 1).as_deref(),
+        Some(rlp)
+    );
+
+    let aa_authorizations = transactions.column_by_name("aa_authorization_list").unwrap();
+    let aa_signature = field(aa_authorizations.as_list::<i32>().values(), "signature");
+    let aa_primitive = field(&aa_signature, "primitive");
+    assert_eq!(
+        value(&field(&aa_primitive, "configurable_account"), 0).as_deref(),
+        Some(rlp)
     );
 }

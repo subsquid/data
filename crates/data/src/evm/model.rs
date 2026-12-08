@@ -109,11 +109,20 @@ pub enum TempoPrimitiveSignature {
     }
 }
 
+/// Tempo `AccountSignature`: a primitive signature or a configurable account quorum.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum TempoAccountSignature {
+    Primitive(TempoPrimitiveSignature),
+    /// RLP hex without the 0x05 type byte, as the node sends it.
+    ConfigurableAccount(HexBytes)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TempoKeychainSignature {
     pub user_address: HexBytes,
-    pub signature: TempoPrimitiveSignature,
+    pub signature: TempoAccountSignature,
     pub version: Option<String>
 }
 
@@ -121,7 +130,9 @@ pub struct TempoKeychainSignature {
 #[serde(untagged)]
 pub enum TempoSignature {
     Keychain(TempoKeychainSignature),
-    Primitive(TempoPrimitiveSignature)
+    Primitive(TempoPrimitiveSignature),
+    /// RLP hex without the 0x05 type byte, as the node sends it.
+    ConfigurableAccount(HexBytes)
 }
 
 #[derive(Deserialize)]
@@ -148,7 +159,7 @@ pub struct TempoSignedKeyAuthorization {
     pub key_id: HexBytes,
     pub expiry: Option<HexBytes>,
     pub limits: Option<Vec<TempoTokenLimit>>,
-    pub signature: TempoPrimitiveSignature
+    pub signature: TempoAccountSignature
 }
 
 #[derive(Deserialize)]

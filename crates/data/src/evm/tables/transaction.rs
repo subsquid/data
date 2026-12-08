@@ -4,7 +4,9 @@ use sqd_array::builder::{
 use sqd_data_core::{struct_builder, table_builder};
 
 use crate::evm::{
-    model::{Block, TempoKeychainSignature, TempoPrimitiveSignature, TempoSignature, Transaction},
+    model::{
+        Block, TempoAccountSignature, TempoKeychainSignature, TempoPrimitiveSignature, TempoSignature, Transaction
+    },
     tables::common::*
 };
 
@@ -29,7 +31,7 @@ struct_builder! {
     }
 }
 
-// Flattened TempoPrimitiveSignature union — all variant fields are nullable,
+// Flattened TempoAccountSignature union — all variant fields are nullable,
 // `sig_type` discriminates which fields are populated.
 struct_builder! {
     TempoPrimSigBuilder {
@@ -42,6 +44,7 @@ struct_builder! {
         pub_key_y: HexBytesBuilder,
         pre_hash: BooleanBuilder,
         webauthn_data: HexBytesBuilder,
+        configurable_account: HexBytesBuilder,
     }
 }
 
@@ -180,6 +183,7 @@ fn push_prim_sig(b: &mut TempoPrimSigBuilder, sig: &TempoPrimitiveSignature) {
             b.pub_key_y.append_null();
             b.pre_hash.append_option(None);
             b.webauthn_data.append_null();
+            b.configurable_account.append_null();
         }
         TempoPrimitiveSignature::P256 {
             r,
@@ -197,6 +201,7 @@ fn push_prim_sig(b: &mut TempoPrimSigBuilder, sig: &TempoPrimitiveSignature) {
             b.pub_key_y.append(pub_key_y);
             b.pre_hash.append(*pre_hash);
             b.webauthn_data.append_null();
+            b.configurable_account.append_null();
         }
         TempoPrimitiveSignature::WebAuthn {
             r,
@@ -214,9 +219,31 @@ fn push_prim_sig(b: &mut TempoPrimSigBuilder, sig: &TempoPrimitiveSignature) {
             b.pub_key_y.append(pub_key_y);
             b.pre_hash.append_option(None);
             b.webauthn_data.append(webauthn_data);
+            b.configurable_account.append_null();
         }
     }
     b.append_valid();
+}
+
+fn push_configurable_account_sig(b: &mut TempoPrimSigBuilder, rlp: &str) {
+    b.sig_type.append("configurableAccount");
+    b.r.append_null();
+    b.s.append_null();
+    b.y_parity.append_option(None);
+    b.v.append_option(None);
+    b.pub_key_x.append_null();
+    b.pub_key_y.append_null();
+    b.pre_hash.append_option(None);
+    b.webauthn_data.append_null();
+    b.configurable_account.append(rlp);
+    b.append_valid();
+}
+
+fn push_account_sig(b: &mut TempoPrimSigBuilder, sig: &TempoAccountSignature) {
+    match sig {
+        TempoAccountSignature::Primitive(prim) => push_prim_sig(b, prim),
+        TempoAccountSignature::ConfigurableAccount(rlp) => push_configurable_account_sig(b, rlp)
+    }
 }
 
 fn push_prim_sig_null(b: &mut TempoPrimSigBuilder) {
@@ -229,6 +256,7 @@ fn push_prim_sig_null(b: &mut TempoPrimSigBuilder) {
     b.pub_key_y.append_null();
     b.pre_hash.append_option(None);
     b.webauthn_data.append_null();
+    b.configurable_account.append_null();
     b.append_null();
 }
 
@@ -239,12 +267,17 @@ fn push_tempo_sig(b: &mut TempoSigBuilder, sig: &TempoSignature) {
             b.user_address.append_null();
             b.version.append_null();
         }
+        TempoSignature::ConfigurableAccount(rlp) => {
+            push_configurable_account_sig(&mut b.primitive, rlp);
+            b.user_address.append_null();
+            b.version.append_null();
+        }
         TempoSignature::Keychain(TempoKeychainSignature {
             user_address,
             signature,
             version
         }) => {
-            push_prim_sig(&mut b.primitive, signature);
+            push_account_sig(&mut b.primitive, signature);
             b.user_address.append(user_address);
             b.version.append_option(version.as_deref());
         }
@@ -375,7 +408,7 @@ impl TransactionBuilder {
             }
             b.limits.append();
 
-            push_prim_sig(&mut b.signature, &ka.signature);
+            push_account_sig(&mut b.signature, &ka.signature);
             b.append_valid();
         } else {
             let b = &mut self.key_authorization;
