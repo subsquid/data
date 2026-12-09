@@ -8,6 +8,7 @@ mod metrics;
 mod proc;
 mod progress;
 mod server;
+mod watchdog;
 mod writer;
 
 fn main() -> anyhow::Result<()> {

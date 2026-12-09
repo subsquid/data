@@ -86,7 +86,13 @@ pub struct Cli {
 
     /// Attempts per S3 call, the first included
     #[arg(long, value_name = "N", default_value_t = 5, value_parser = value_parser!(u32).range(1..))]
-    pub s3_max_attempts: u32
+    pub s3_max_attempts: u32,
+
+    /// Least time the uploader may hold one chunk before the process ends with an error, in
+    /// seconds. Large chunks get more: the bound grows with the time their uploads may take,
+    /// retries included
+    #[arg(long, value_name = "SECS", default_value_t = 3 * 3600, value_parser = value_parser!(u64).range(1..))]
+    pub stall_timeout: u64
 }
 
 #[cfg(test)]
@@ -131,5 +137,6 @@ mod tests {
         assert_eq!(cli.s3_timeout_base, 120);
         assert_eq!(cli.s3_min_upload_rate, 512 * 1024);
         assert_eq!(cli.s3_max_attempts, 5);
+        assert_eq!(cli.stall_timeout, 3 * 3600);
     }
 }

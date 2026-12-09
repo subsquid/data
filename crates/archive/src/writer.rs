@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use sqd_data_core::PreparedChunk;
 use sqd_dataset::{DatasetDescriptionRef, TableDescription};
 
-use crate::{fs::FSRef, layout::DataChunk, metrics};
+use crate::{fs::FSRef, layout::DataChunk, metrics, watchdog::Watchdog};
 
 pub struct WriterItem {
     pub chunk: DataChunk,
@@ -26,20 +26,30 @@ pub struct WriterItem {
 pub struct Writer {
     fs: FSRef,
     chunk_receiver: tokio::sync::mpsc::Receiver<WriterItem>,
-    attach_index_field: bool
+    attach_index_field: bool,
+    watchdog: Arc<Watchdog>
 }
 
 impl Writer {
-    pub fn new(fs: FSRef, chunk_receiver: tokio::sync::mpsc::Receiver<WriterItem>, attach_index_field: bool) -> Writer {
+    pub fn new(
+        fs: FSRef,
+        chunk_receiver: tokio::sync::mpsc::Receiver<WriterItem>,
+        attach_index_field: bool,
+        watchdog: Arc<Watchdog>
+    ) -> Writer {
         Writer {
             fs,
             chunk_receiver,
-            attach_index_field
+            attach_index_field,
+            watchdog
         }
     }
 
     pub async fn start(&mut self) -> anyhow::Result<()> {
         while let Some(mut item) = self.chunk_receiver.recv().await {
+            // armed first: nothing between the receive and here may block unwatched
+            self.watchdog.take(item.chunk.path());
+            metrics::PENDING_CHUNKS.dec();
             tracing::info!("writing {}", item.chunk.path());
 
             let last_block = item.chunk.last_block;
@@ -51,18 +61,27 @@ impl Writer {
 
             let mut files = writer_handle.await??;
 
+            // blocks.parquet goes last: it marks the chunk complete
             let blocks_pos = files.iter().position(|file| file.ends_with("blocks.parquet")).unwrap();
             let blocks = files.swap_remove(blocks_pos);
+            files.push(blocks);
 
-            let chunk_path = item.chunk.path();
-            for file in files {
-                let file_name = file.file_name().unwrap().to_str().unwrap();
-                let dest = format!("{}/{}", chunk_path, file_name);
-                self.fs.move_local(&file, &dest).await?;
+            let mut bounds = Vec::with_capacity(files.len());
+            for file in &files {
+                bounds.push(self.fs.upload_bound(std::fs::metadata(file)?.len()));
             }
 
-            let dest = format!("{}/blocks.parquet", chunk_path);
-            self.fs.move_local(&blocks, &dest).await?;
+            let chunk_path = item.chunk.path();
+            for (i, file) in files.iter().enumerate() {
+                // before each file, allow the uploads still to do, so time already spent
+                // (encoding, local reads, earlier files) never eats into them
+                self.watchdog.extend(bounds[i..].iter().sum());
+                let file_name = file.file_name().unwrap().to_str().unwrap();
+                let dest = format!("{}/{}", chunk_path, file_name);
+                self.watchdog.phase(format!("upload {file_name}"));
+                self.fs.move_local(file, &dest).await?;
+            }
+            self.watchdog.release();
 
             metrics::LATEST_SAVED_BLOCK.set(last_block);
             metrics::LAST_SAVED_BLOCK.inner().set(last_block);

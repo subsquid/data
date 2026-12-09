@@ -149,6 +149,9 @@ impl<B: BlockChunkBuilder<Block: Block>> Proc<B> {
                 description: self.chunk_writer.dataset_description()
             })
             .await?;
+        // counted up here and down on receive: both sides change it atomically, so it settles on the
+        // queue length whatever the order of the two
+        metrics::PENDING_CHUNKS.inc();
 
         self.blocks_buffered = 0;
         self.first_block = self.last_block + 1;
