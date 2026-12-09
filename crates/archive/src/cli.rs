@@ -76,12 +76,12 @@ pub struct Cli {
     pub attach_idx_field: bool,
 
     /// Per-attempt timeout of an S3 list or delete, and the fixed part of a PUT's, in seconds
-    #[arg(long, value_name = "SECS", default_value_t = 60, value_parser = value_parser!(u64).range(1..))]
+    #[arg(long, value_name = "SECS", default_value_t = 120, value_parser = value_parser!(u64).range(1..))]
     pub s3_timeout_base: u64,
 
     /// Slowest upload rate an S3 PUT attempt is allowed before it is timed out and retried, in
     /// bytes per second
-    #[arg(long, value_name = "BYTES", default_value_t = 2_000_000, value_parser = value_parser!(u64).range(1..))]
+    #[arg(long, value_name = "BYTES", default_value_t = 524_288, value_parser = value_parser!(u64).range(1..))]
     pub s3_min_upload_rate: u64,
 
     /// Attempts per S3 call, the first included
@@ -123,5 +123,13 @@ mod tests {
         assert!(cli.validate_chain_continuity && cli.json_log);
         assert!(parse(&["--validate-chain-continuity=true"]).validate_chain_continuity);
         assert!(!parse(&["--validate-chain-continuity=false"]).validate_chain_continuity);
+    }
+
+    #[test]
+    fn s3_bounds_are_generous_by_default() {
+        let cli = parse(&[]);
+        assert_eq!(cli.s3_timeout_base, 120);
+        assert_eq!(cli.s3_min_upload_rate, 512 * 1024);
+        assert_eq!(cli.s3_max_attempts, 5);
     }
 }
