@@ -61,26 +61,26 @@ impl Writer {
 
             let mut files = writer_handle.await??;
 
-            let mut upload_bound = std::time::Duration::ZERO;
-            for file in &files {
-                upload_bound += self.fs.upload_bound(std::fs::metadata(file)?.len());
-            }
-            self.watchdog.extend(upload_bound);
-
+            // blocks.parquet goes last: it marks the chunk complete
             let blocks_pos = files.iter().position(|file| file.ends_with("blocks.parquet")).unwrap();
             let blocks = files.swap_remove(blocks_pos);
+            files.push(blocks);
+
+            let mut bounds = Vec::with_capacity(files.len());
+            for file in &files {
+                bounds.push(self.fs.upload_bound(std::fs::metadata(file)?.len()));
+            }
 
             let chunk_path = item.chunk.path();
-            for file in files {
+            for (i, file) in files.iter().enumerate() {
+                // before each file, allow the uploads still to do, so time already spent
+                // (encoding, local reads, earlier files) never eats into them
+                self.watchdog.extend(bounds[i..].iter().sum());
                 let file_name = file.file_name().unwrap().to_str().unwrap();
                 let dest = format!("{}/{}", chunk_path, file_name);
                 self.watchdog.phase(format!("upload {file_name}"));
-                self.fs.move_local(&file, &dest).await?;
+                self.fs.move_local(file, &dest).await?;
             }
-
-            let dest = format!("{}/blocks.parquet", chunk_path);
-            self.watchdog.phase("upload blocks.parquet".to_string());
-            self.fs.move_local(&blocks, &dest).await?;
             self.watchdog.release();
 
             metrics::LATEST_SAVED_BLOCK.set(last_block);

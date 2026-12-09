@@ -326,7 +326,12 @@ async fn exposes_the_chunk_in_hand_and_counts_a_timed_out_attempt() {
     let released = async {
         loop {
             if let Some(page) = scrape(port).await {
-                if sample(&page, START) == Some(0.0) && sample(&page, PUT_TIMEOUTS).is_some() {
+                // between two chunks START is 0 too, with more queued: wait for an empty queue
+                if sample(&page, START) == Some(0.0)
+                    && sample(&page, DEADLINE) == Some(0.0)
+                    && sample(&page, "sqd_writer_pending_chunks") == Some(0.0)
+                    && sample(&page, PUT_TIMEOUTS).is_some()
+                {
                     return page;
                 }
             }
