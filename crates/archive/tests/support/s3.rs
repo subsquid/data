@@ -58,6 +58,10 @@ impl FakeS3 {
             .insert(key.to_string(), body.to_vec());
     }
 
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.lock().unwrap().objects.get(key).cloned()
+    }
+
     pub fn keys(&self) -> Vec<String> {
         self.inner.lock().unwrap().objects.keys().cloned().collect()
     }

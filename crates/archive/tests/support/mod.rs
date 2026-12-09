@@ -97,3 +97,40 @@ pub fn assert_covers(chunks: &[(u64, u64)], first: u64, last: u64) {
         chunks.last().unwrap().1
     );
 }
+
+/// Block numbers in the `blocks.parquet` files of the complete chunks, chunk by chunk, in order
+pub fn stored_blocks(s3: &s3::FakeS3) -> Vec<u64> {
+    let mut dirs: Vec<(u64, String)> = s3
+        .keys()
+        .iter()
+        .filter_map(|k| k.strip_suffix("/blocks.parquet"))
+        .map(|dir| (parse_chunk_dir(dir).expect("a canonical chunk dir").0, dir.to_string()))
+        .collect();
+    dirs.sort();
+    let mut numbers = Vec::new();
+    for (_, dir) in dirs {
+        let body = s3.get(&format!("{dir}/blocks.parquet")).unwrap();
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(body))
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let column = arrow::compute::cast(
+                batch.column_by_name("number").unwrap(),
+                &arrow::datatypes::DataType::UInt64
+            )
+            .unwrap();
+            let column = column.as_any().downcast_ref::<arrow::array::UInt64Array>().unwrap();
+            numbers.extend(column.values().iter().copied());
+        }
+    }
+    numbers
+}
+
+/// Asserts the stored blocks are exactly `first..=last`, each once, in order
+pub fn assert_stored_blocks(s3: &s3::FakeS3, first: u64, last: u64) {
+    let numbers = stored_blocks(s3);
+    let expected: Vec<u64> = (first..=last).collect();
+    assert_eq!(numbers, expected, "stored blocks");
+}

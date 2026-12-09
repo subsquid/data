@@ -6,7 +6,7 @@ mod support;
 use std::time::Duration;
 
 use support::{
-    assert_covers, complete_chunks,
+    assert_covers, assert_stored_blocks, complete_chunks,
     ingest::{Behaviour, FakeIngest},
     parse_chunk_dir,
     s3::{Event, FakeS3},
@@ -29,6 +29,7 @@ async fn writes_the_range_as_contiguous_chunks_and_exits() {
     let chunks = complete_chunks(&s3.keys());
     assert!(chunks.len() > 1, "expected several chunks: {chunks:?}");
     assert_covers(&chunks, 0, 59);
+    assert_stored_blocks(&s3, 0, 59);
 }
 
 #[tokio::test]
@@ -117,6 +118,7 @@ async fn reconnects_from_the_next_block_after_a_cut_mid_line() {
     // the half line is a transport error, not a bad block: retried, nothing lost or repeated
     assert!(status.success(), "{status}");
     assert_covers(&complete_chunks(&s3.keys()), 0, 59);
+    assert_stored_blocks(&s3, 0, 59);
     assert_eq!(ingest.requests(), vec![(0, Some(59)), (15, Some(59))]);
 }
 
@@ -156,7 +158,7 @@ async fn fails_when_the_first_request_gets_an_http_error() {
 #[tokio::test]
 async fn currently_retries_an_unparseable_line_forever() {
     let (s3, s3_addr) = FakeS3::start().await;
-    let script = (0..20).map(|_| Behaviour::BadLineAfter(5)).collect();
+    let script = (0..20).map(|_| Behaviour::BadLineAt(5)).collect();
     let (ingest, ingest_addr) = FakeIngest::start(1000, script).await;
 
     let mut writer = Writer::spawn(s3_addr, ingest_addr, 0, Some(59));
@@ -165,7 +167,10 @@ async fn currently_retries_an_unparseable_line_forever() {
         writer.wait(Duration::from_secs(12)).await.is_none(),
         "the writer exited"
     );
-    assert!(ingest.requests().len() >= 3, "{:?}", ingest.requests());
+    let requests = ingest.requests();
+    assert!(requests.len() >= 3, "{requests:?}");
+    // stuck on the same block, not skipping past it
+    assert!(requests[1..].iter().all(|&(from, _)| from == 5), "{requests:?}");
     let _ = s3;
 }
 

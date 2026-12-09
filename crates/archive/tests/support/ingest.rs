@@ -29,8 +29,9 @@ pub enum Behaviour {
     CutMidLineAfter(usize),
     /// `n` blocks, then the connection breaks between lines
     ResetAfter(usize),
-    /// `n` blocks, then a line that is not a block
-    BadLineAfter(usize),
+    /// The blocks before block `.0`, then a line that is not a block, wherever the request
+    /// starts: a malformed block that stays malformed
+    BadLineAt(u64),
     /// An HTTP error status, no body
     Status(u16)
 }
@@ -116,9 +117,9 @@ async fn handle(State(ingest): State<FakeIngest>, Json(range): Json<BlockRange>)
             Body::from_stream(take(n).chain(futures::stream::iter([Ok(half)])).chain(broken()))
         }
         Behaviour::ResetAfter(n) => Body::from_stream(take(n).chain(broken())),
-        Behaviour::BadLineAfter(n) => {
+        Behaviour::BadLineAt(block) => {
             let bad = futures::stream::iter(vec![Ok(Bytes::from_static(b"{\"not\":\"a block\"}\n"))]);
-            Body::from_stream(take(n).chain(bad))
+            Body::from_stream(take(block.saturating_sub(range.from) as usize).chain(bad))
         }
         Behaviour::Status(code) => return StatusCode::from_u16(code).unwrap().into_response()
     };
