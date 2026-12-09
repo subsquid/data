@@ -44,7 +44,15 @@ pub struct Cli {
     pub max_num_rows: usize,
 
     /// Check if block parent hash matches previous block hash
-    #[arg(long, require_equals = false, num_args = 0..=1, default_value_t = true)]
+    /// (on when omitted or given bare; `--validate-chain-continuity=false` turns it off)
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        require_equals = true,
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true"
+    )]
     pub validate_chain_continuity: bool,
 
     /// Network kind
@@ -66,4 +74,41 @@ pub struct Cli {
     /// Whether to attach an index field to each record
     #[arg(long)]
     pub attach_idx_field: bool
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::Cli;
+
+    fn parse(extra: &[&str]) -> Cli {
+        let base = [
+            "sqd-archive",
+            "--src",
+            "http://localhost:3000",
+            "--dest",
+            "/tmp/x",
+            "--network-kind",
+            "evm"
+        ];
+        Cli::try_parse_from(base.iter().chain(extra)).unwrap()
+    }
+
+    #[test]
+    fn definition_is_consistent() {
+        // clap checks this only in debug builds, where an inconsistent argument panics at startup
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn chain_continuity_validation_is_on_unless_turned_off() {
+        assert!(parse(&[]).validate_chain_continuity);
+        assert!(parse(&["--validate-chain-continuity"]).validate_chain_continuity);
+        // the solana chart passes it bare, followed by more arguments
+        let cli = parse(&["--validate-chain-continuity", "--json-log"]);
+        assert!(cli.validate_chain_continuity && cli.json_log);
+        assert!(parse(&["--validate-chain-continuity=true"]).validate_chain_continuity);
+        assert!(!parse(&["--validate-chain-continuity=false"]).validate_chain_continuity);
+    }
 }

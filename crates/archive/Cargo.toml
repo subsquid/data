@@ -33,3 +33,13 @@ url = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+arrow = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+parquet = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["full"] }
+url = { workspace = true }
