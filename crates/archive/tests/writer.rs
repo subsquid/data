@@ -405,3 +405,153 @@ async fn shows_the_queue_filling_behind_a_stuck_upload() {
         .await
         .expect("the gauge shows a full queue");
 }
+
+/// RLP hex of a Tempo T14 configurable account signature, as the node sends it
+const CONFIGURABLE_ACCOUNT_RLP: &str = "0xf8d894cb5b1b4aac606ffe21b8d03bc08765170c72cfae";
+
+/// An EVM block; block 5 carries Tempo `0x76` transactions signed by a configurable account
+/// (blocks 52855031 on tempo-mainnet and 45752197 on moderato have this form): the bare form
+/// with one in `aaAuthorizationList`, and the form inside a keychain signature with one in
+/// `keyAuthorization`
+fn evm_block_line(number: u64) -> String {
+    let parent = if number == 0 {
+        format!("0x{:064x}", 0)
+    } else {
+        support::ingest::block_hash(number - 1)
+    };
+    let transactions = if number == 5 {
+        let rlp = CONFIGURABLE_ACCOUNT_RLP;
+        let tx = |index: u64, signature: serde_json::Value, extra: serde_json::Value| {
+            let mut tx = serde_json::json!({
+                "transactionIndex": index,
+                "hash": format!("0x{:064x}", 0xdead00 + index),
+                "nonce": index,
+                "from": format!("0x{:040x}", 0xbeef00 + index),
+                "type": 118,
+                "gas": "0x8000",
+                "calls": [{"to": format!("0x{:040x}", 0xca11), "value": "0x0", "input": "0x"}],
+                "signature": signature,
+                "cumulativeGasUsed": "0x8000",
+                "gasUsed": "0x8000",
+                "logsBloom": "0x00",
+                "status": 1
+            });
+            tx.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            tx
+        };
+        serde_json::json!([
+            tx(
+                0,
+                serde_json::json!(rlp),
+                serde_json::json!({
+                    "aaAuthorizationList": [{
+                        "chainId": "0x1079", "address": format!("0x{:040x}", 0xa11), "nonce": 1, "signature": rlp
+                    }]
+                })
+            ),
+            tx(
+                1,
+                serde_json::json!({"userAddress": format!("0x{:040x}", 0x1234), "version": "v2", "signature": rlp}),
+                serde_json::json!({
+                    "keyAuthorization": {
+                        "chainId": "0x1079", "keyType": "secp256k1", "keyId": format!("0x{:040x}", 0x4e7), "signature": rlp
+                    }
+                })
+            )
+        ])
+    } else {
+        serde_json::json!([])
+    };
+    let block = serde_json::json!({
+        "header": {
+            "number": number,
+            "hash": support::ingest::block_hash(number),
+            "parentHash": parent,
+            "timestamp": 1_760_000_000 + number,
+            "transactionsRoot": format!("0x{:064x}", 2),
+            "receiptsRoot": format!("0x{:064x}", 3),
+            "stateRoot": format!("0x{:064x}", 4),
+            "logsBloom": "0x00",
+            "sha3Uncles": format!("0x{:064x}", 5),
+            "extraData": "0x",
+            "miner": format!("0x{:040x}", 1),
+            "size": 1000,
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x0"
+        },
+        "transactions": transactions
+    });
+    format!("{block}\n")
+}
+
+#[tokio::test]
+async fn stores_tempo_configurable_account_signatures() {
+    use arrow::array::{Array, AsArray};
+
+    let (s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start_with_blocks(1000, vec![], evm_block_line).await;
+
+    let status = Writer::spawn_kind_with("evm", s3_addr, ingest_addr, 0, Some(9), &[])
+        .wait(RUN)
+        .await
+        .expect("exits");
+
+    // the old model refused the block as "not a block": a fatal error, the writer stalled at it
+    assert!(status.success(), "{status}");
+    assert_covers(&complete_chunks(&s3.keys()), 0, 9);
+    assert_stored_blocks(&s3, 0, 9);
+
+    let mut signatures = Vec::new();
+    let mut key_signatures = Vec::new();
+    let mut aa_signatures = Vec::new();
+    for key in s3.keys().iter().filter(|k| k.ends_with("/transactions.parquet")) {
+        let body = s3.get(key).unwrap();
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(body))
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let member = |array: &dyn Array, path: &[&str]| {
+                let mut array = array.as_struct().column_by_name(path[0]).unwrap().clone();
+                for name in &path[1..] {
+                    array = array.as_struct().column_by_name(name).unwrap().clone();
+                }
+                array
+            };
+            let strings = |array: &dyn Array| -> Vec<Option<String>> {
+                array.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect()
+            };
+            let signature = batch.column_by_name("signature").unwrap();
+            signatures.extend(
+                strings(&member(signature, &["primitive", "configurable_account"]))
+                    .into_iter()
+                    .zip(strings(&member(signature, &["user_address"])))
+            );
+            let key_authorization = batch.column_by_name("key_authorization").unwrap();
+            key_signatures.extend(strings(&member(
+                key_authorization,
+                &["signature", "configurable_account"]
+            )));
+            let aa = batch
+                .column_by_name("aa_authorization_list")
+                .unwrap()
+                .as_list::<i32>()
+                .clone();
+            aa_signatures.extend(strings(&member(
+                aa.values().as_ref(),
+                &["signature", "primitive", "configurable_account"]
+            )));
+        }
+    }
+
+    let rlp = Some(CONFIGURABLE_ACCOUNT_RLP.to_string());
+    signatures.sort();
+    assert_eq!(
+        signatures,
+        vec![(rlp.clone(), None), (rlp.clone(), Some(format!("0x{:040x}", 0x1234)))]
+    );
+    key_signatures.sort();
+    assert_eq!(key_signatures, vec![None, rlp.clone()]);
+    assert_eq!(aa_signatures, vec![rlp]);
+}
