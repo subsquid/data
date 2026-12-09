@@ -4834,6 +4834,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "axum",
+ "bytes",
  "clap",
  "futures",
  "parquet",
