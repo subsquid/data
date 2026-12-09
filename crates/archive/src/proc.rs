@@ -149,6 +149,8 @@ impl<B: BlockChunkBuilder<Block: Block>> Proc<B> {
                 description: self.chunk_writer.dataset_description()
             })
             .await?;
+        // set here as well as on receive: while the uploader is stuck, only the sender sees the queue grow
+        metrics::PENDING_CHUNKS.set((self.chunk_sender.max_capacity() - self.chunk_sender.capacity()) as i64);
 
         self.blocks_buffered = 0;
         self.first_block = self.last_block + 1;

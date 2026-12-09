@@ -361,3 +361,29 @@ async fn the_watchdog_never_stops_a_writer_idle_at_the_head() {
     assert!(!chunks.is_empty(), "nothing saved");
     assert_covers(&chunks, 0, chunks.last().unwrap().1);
 }
+
+#[tokio::test]
+async fn shows_the_queue_filling_behind_a_stuck_upload() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    s3.hang_puts("blocks.parquet", usize::MAX);
+    let (_ingest, ingest_addr) = FakeIngest::start(1000, vec![]).await;
+    let port = free_port();
+    let port_arg = port.to_string();
+    let args = ["--s3-timeout-base", "600", "--prom-port", &port_arg];
+    let _writer = Writer::spawn_with(s3_addr, ingest_addr, 0, None, &args);
+
+    // the first chunk's marker PUT never ends; the next chunks pile up in the queue of 5
+    let full = async {
+        loop {
+            if let Some(page) = scrape(port).await {
+                if sample(&page, "sqd_writer_pending_chunks") == Some(5.0) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(RUN, full)
+        .await
+        .expect("the gauge shows a full queue");
+}
