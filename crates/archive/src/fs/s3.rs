@@ -22,6 +22,13 @@ impl S3Options {
     pub fn put_attempt_timeout(&self, len: usize) -> Duration {
         self.attempt_timeout_base + Duration::from_secs_f64(len as f64 / self.min_upload_bytes_per_sec.max(1) as f64)
     }
+
+    /// Longest a PUT of `len` bytes may take: every attempt timing out, plus the retry backoff
+    /// (the standard retry strategy waits at most 20 s between attempts)
+    pub fn put_bound(&self, len: usize) -> Duration {
+        self.put_attempt_timeout(len) * self.max_attempts
+            + Duration::from_secs(20) * self.max_attempts.saturating_sub(1)
+    }
 }
 
 pub struct S3Fs {
@@ -132,6 +139,10 @@ impl S3Fs {
 
 #[async_trait]
 impl Fs for S3Fs {
+    fn upload_bound(&self, len: u64) -> Duration {
+        self.options.put_bound(len as usize)
+    }
+
     fn cd(&self, path: &str) -> FSRef {
         Arc::new(Self {
             client: self.client.clone(),
@@ -254,5 +265,7 @@ mod tests {
         };
         assert_eq!(options.put_attempt_timeout(0), Duration::from_secs(60));
         assert_eq!(options.put_attempt_timeout(500_000_000), Duration::from_secs(310));
+        // 5 attempts of 310 s, and 4 backoffs of at most 20 s
+        assert_eq!(options.put_bound(500_000_000), Duration::from_secs(5 * 310 + 4 * 20));
     }
 }

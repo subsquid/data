@@ -18,6 +18,7 @@ use crate::{
     metrics,
     proc::Proc,
     server::run_server,
+    watchdog::Watchdog,
     writer::Writer
 };
 
@@ -83,9 +84,20 @@ pub async fn run(args: Cli) -> anyhow::Result<()> {
         NetworkKind::Tron => proc!(TronChunkBuilder::default())
     };
 
+    let watchdog = Watchdog::new(Duration::from_secs(args.stall_timeout));
+    watchdog.spawn(|stall| {
+        tracing::error!(
+            chunk = stall.chunk,
+            phase = stall.phase,
+            elapsed_secs = stall.elapsed.as_secs(),
+            "the uploader holds a chunk past its deadline, exiting"
+        );
+        std::process::exit(1);
+    });
+
     let attach_idx_field = args.attach_idx_field;
     let write_task = tokio::spawn(async move {
-        let mut writer = Writer::new(fs, chunk_receiver, attach_idx_field);
+        let mut writer = Writer::new(fs, chunk_receiver, attach_idx_field, watchdog);
         writer.start().await
     });
 

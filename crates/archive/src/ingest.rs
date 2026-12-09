@@ -12,6 +12,8 @@ use tokio_util::io::StreamReader;
 use tracing::{error, info};
 use url::Url;
 
+use crate::metrics;
+
 #[derive(Serialize)]
 struct BlockRange {
     from: BlockNumber,
@@ -46,6 +48,10 @@ pub fn ingest_from_service<B: Block + DeserializeOwned>(
                 }
                 Err(FetchError::Status(err)) if !had_response => Err(err)?,
                 Err(err) => {
+                    metrics::source_reconnect(match err {
+                        FetchError::Status(_) => "status",
+                        FetchError::Transport(_) => "transport"
+                    });
                     error!(err =? err, "data streaming error, will pause for 5 sec and try again");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue
@@ -69,6 +75,7 @@ pub fn ingest_from_service<B: Block + DeserializeOwned>(
                             }
                             Err(err) if !terminated => {
                                 stream_is_empty = false;
+                                metrics::source_reconnect("cut_mid_line");
                                 error!(err =? err, "data stream ended in the middle of a line, will pause for 5 sec and try again");
                                 tokio::time::sleep(Duration::from_secs(5)).await;
                                 break
@@ -81,6 +88,7 @@ pub fn ingest_from_service<B: Block + DeserializeOwned>(
                     }
                     Err(err) => {
                         stream_is_empty = false;
+                        metrics::source_reconnect("stream_error");
                         error!(err =? err, "data streaming error, will pause for 5 sec and try again");
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         break

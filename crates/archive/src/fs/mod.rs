@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::fs::{local::LocalFs, s3::S3Fs};
 
+mod attempts;
 pub mod local;
 pub mod s3;
 
@@ -21,6 +22,12 @@ pub trait Fs {
     async fn move_local(&self, local_src: &Path, dest: &str) -> anyhow::Result<()>;
 
     async fn delete(&self, path: &str) -> anyhow::Result<()>;
+
+    /// Longest a `move_local` of a `len`-byte file may take, all retries included, if the store
+    /// bounds its calls; zero if it does not
+    fn upload_bound(&self, _len: u64) -> Duration {
+        Duration::ZERO
+    }
 }
 
 pub async fn create_fs(url: &str, s3_options: S3Options) -> anyhow::Result<FSRef> {
@@ -51,7 +58,10 @@ pub async fn create_fs(url: &str, s3_options: S3Options) -> anyhow::Result<FSRef
                     config_loader = config_loader.endpoint_url(s3_endpoint);
                 }
                 let config = config_loader.load().await;
-                let s3_client = aws_sdk_s3::Client::new(&config);
+                let s3_config = aws_sdk_s3::config::Builder::from(&config)
+                    .interceptor(attempts::AttemptMetrics)
+                    .build();
+                let s3_client = aws_sdk_s3::Client::from_conf(s3_config);
 
                 let fs = S3Fs::new(s3_client, bucket.to_string(), s3_options).cd(u.path());
                 Ok(fs)

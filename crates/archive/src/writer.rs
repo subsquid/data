@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use sqd_data_core::PreparedChunk;
 use sqd_dataset::{DatasetDescriptionRef, TableDescription};
 
-use crate::{fs::FSRef, layout::DataChunk, metrics};
+use crate::{fs::FSRef, layout::DataChunk, metrics, watchdog::Watchdog};
 
 pub struct WriterItem {
     pub chunk: DataChunk,
@@ -26,21 +26,30 @@ pub struct WriterItem {
 pub struct Writer {
     fs: FSRef,
     chunk_receiver: tokio::sync::mpsc::Receiver<WriterItem>,
-    attach_index_field: bool
+    attach_index_field: bool,
+    watchdog: Arc<Watchdog>
 }
 
 impl Writer {
-    pub fn new(fs: FSRef, chunk_receiver: tokio::sync::mpsc::Receiver<WriterItem>, attach_index_field: bool) -> Writer {
+    pub fn new(
+        fs: FSRef,
+        chunk_receiver: tokio::sync::mpsc::Receiver<WriterItem>,
+        attach_index_field: bool,
+        watchdog: Arc<Watchdog>
+    ) -> Writer {
         Writer {
             fs,
             chunk_receiver,
-            attach_index_field
+            attach_index_field,
+            watchdog
         }
     }
 
     pub async fn start(&mut self) -> anyhow::Result<()> {
         while let Some(mut item) = self.chunk_receiver.recv().await {
+            metrics::PENDING_CHUNKS.set(self.chunk_receiver.len() as i64);
             tracing::info!("writing {}", item.chunk.path());
+            self.watchdog.take(item.chunk.path());
 
             let last_block = item.chunk.last_block;
             let target_dir = tempfile::tempdir()?.into_path();
@@ -51,6 +60,12 @@ impl Writer {
 
             let mut files = writer_handle.await??;
 
+            let mut upload_bound = std::time::Duration::ZERO;
+            for file in &files {
+                upload_bound += self.fs.upload_bound(std::fs::metadata(file)?.len());
+            }
+            self.watchdog.extend(upload_bound);
+
             let blocks_pos = files.iter().position(|file| file.ends_with("blocks.parquet")).unwrap();
             let blocks = files.swap_remove(blocks_pos);
 
@@ -58,11 +73,14 @@ impl Writer {
             for file in files {
                 let file_name = file.file_name().unwrap().to_str().unwrap();
                 let dest = format!("{}/{}", chunk_path, file_name);
+                self.watchdog.phase(format!("upload {file_name}"));
                 self.fs.move_local(&file, &dest).await?;
             }
 
             let dest = format!("{}/blocks.parquet", chunk_path);
+            self.watchdog.phase("upload blocks.parquet".to_string());
             self.fs.move_local(&blocks, &dest).await?;
+            self.watchdog.release();
 
             metrics::LATEST_SAVED_BLOCK.set(last_block);
             metrics::LAST_SAVED_BLOCK.inner().set(last_block);

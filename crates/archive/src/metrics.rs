@@ -4,9 +4,11 @@ use std::sync::{
 };
 
 use prometheus_client::{
-    metrics::{counter::Counter, gauge::Gauge},
+    metrics::{counter::Counter, family::Family, gauge::Gauge},
     registry::Registry
 };
+
+type Labels = Vec<(&'static str, String)>;
 
 pub static PROGRESS: LazyLock<Gauge<f64, AtomicU64>> = LazyLock::new(Gauge::default);
 pub static LATEST_BLOCK_TIMESTAMP: LazyLock<Gauge<i64, AtomicI64>> = LazyLock::new(Gauge::default);
@@ -14,6 +16,27 @@ pub static LATEST_BLOCK: LazyLock<Gauge<u64, AtomicU64>> = LazyLock::new(Gauge::
 pub static LATEST_SAVED_BLOCK: LazyLock<Gauge<u64, AtomicU64>> = LazyLock::new(Gauge::default);
 pub static LAST_BLOCK: LazyLock<Counter> = LazyLock::new(Counter::default);
 pub static LAST_SAVED_BLOCK: LazyLock<Counter> = LazyLock::new(Counter::default);
+
+pub static CURRENT_CHUNK_START: LazyLock<Gauge<f64, AtomicU64>> = LazyLock::new(Gauge::default);
+pub static CURRENT_CHUNK_DEADLINE: LazyLock<Gauge<f64, AtomicU64>> = LazyLock::new(Gauge::default);
+pub static PENDING_CHUNKS: LazyLock<Gauge<i64, AtomicI64>> = LazyLock::new(Gauge::default);
+static S3_ATTEMPTS: LazyLock<Family<Labels, Counter>> = LazyLock::new(Family::default);
+static SOURCE_RECONNECTS: LazyLock<Family<Labels, Counter>> = LazyLock::new(Family::default);
+
+pub fn s3_attempt(operation: &str, result: &'static str) {
+    S3_ATTEMPTS
+        .get_or_create(&vec![
+            ("operation", operation.to_string()),
+            ("result", result.to_string()),
+        ])
+        .inc();
+}
+
+pub fn source_reconnect(reason: &'static str) {
+    SOURCE_RECONNECTS
+        .get_or_create(&vec![("reason", reason.to_string())])
+        .inc();
+}
 
 pub fn register_metrics(registry: &mut Registry) {
     registry.register(
@@ -40,4 +63,31 @@ pub fn register_metrics(registry: &mut Registry) {
     // kept for compatibility with the old metrics
     registry.register("sqd_last_block", "Last ingested block", LAST_BLOCK.clone());
     registry.register("sqd_last_saved_block", "Last saved block", LAST_SAVED_BLOCK.clone());
+
+    registry.register(
+        "sqd_writer_current_chunk_start_timestamp_seconds",
+        "Unix time the uploader took its current chunk; 0 when it holds none",
+        CURRENT_CHUNK_START.clone()
+    );
+    registry.register(
+        "sqd_writer_current_chunk_deadline_timestamp_seconds",
+        "Unix time after which the watchdog ends the process if the current chunk is not saved; 0 when \
+         the uploader holds none",
+        CURRENT_CHUNK_DEADLINE.clone()
+    );
+    registry.register(
+        "sqd_writer_pending_chunks",
+        "Chunks waiting for the uploader",
+        PENDING_CHUNKS.clone()
+    );
+    registry.register(
+        "sqd_writer_s3_attempts",
+        "S3 call attempts by operation and result (ok, timeout, error)",
+        S3_ATTEMPTS.clone()
+    );
+    registry.register(
+        "sqd_writer_source_reconnects",
+        "Reconnects to the data source by reason",
+        SOURCE_RECONNECTS.clone()
+    );
 }

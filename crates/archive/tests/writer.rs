@@ -6,11 +6,11 @@ mod support;
 use std::time::Duration;
 
 use support::{
-    assert_covers, assert_stored_blocks, complete_chunks,
+    assert_covers, assert_stored_blocks, complete_chunks, free_port,
     ingest::{Behaviour, FakeIngest},
     parse_chunk_dir,
     s3::{Event, FakeS3},
-    Writer
+    sample, scrape, Writer
 };
 
 const RUN: Duration = Duration::from_secs(60);
@@ -268,4 +268,96 @@ async fn fails_when_put_responses_never_come() {
         .count();
     assert_eq!(marker_puts, 2, "one PUT per attempt");
     assert!(parse_chunk_dir(s3.keys()[0].rsplit_once('/').unwrap().0).is_some());
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+const START: &str = "sqd_writer_current_chunk_start_timestamp_seconds";
+const DEADLINE: &str = "sqd_writer_current_chunk_deadline_timestamp_seconds";
+const PUT_TIMEOUTS: &str = r#"sqd_writer_s3_attempts_total{operation="PutObject",result="timeout"}"#;
+const PUT_OKS: &str = r#"sqd_writer_s3_attempts_total{operation="PutObject",result="ok"}"#;
+
+#[tokio::test]
+async fn exposes_the_chunk_in_hand_and_counts_a_timed_out_attempt() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    s3.hang_puts("blocks.parquet", 1);
+    // blocks 0..=59 only: afterwards the writer idles at the head and keeps serving metrics
+    let (_ingest, ingest_addr) = FakeIngest::start(59, vec![]).await;
+    let port = free_port();
+    let port_arg = port.to_string();
+    let args = [
+        "--s3-timeout-base",
+        "3",
+        "--stall-timeout",
+        "600",
+        "--prom-port",
+        &port_arg
+    ];
+    let mut writer = Writer::spawn_with(s3_addr, ingest_addr, 0, None, &args);
+
+    // while the first marker PUT hangs, the chunk is in hand, with at least the 600 s floor
+    let hung = async {
+        loop {
+            let marker_put = s3
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::Put(k) if k.ends_with("blocks.parquet")));
+            if marker_put {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(RUN, hung).await.expect("a marker PUT arrives");
+    let page = scrape(port).await.expect("metrics are served");
+    let start = sample(&page, START).expect("start is exposed");
+    let deadline = sample(&page, DEADLINE).expect("deadline is exposed");
+    let now = unix_now();
+    assert!(start > now - 30.0 && start <= now + 1.0, "start {start}, now {now}");
+    assert!(deadline >= start + 599.0, "start {start}, deadline {deadline}");
+
+    // once the retried marker is saved, nothing is in hand (the writer waits at the head with a
+    // partial chunk, which it closes only on size), and the hung attempt was counted
+    let released = async {
+        loop {
+            if let Some(page) = scrape(port).await {
+                if sample(&page, START) == Some(0.0) && sample(&page, PUT_TIMEOUTS).is_some() {
+                    return page;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let page = tokio::time::timeout(RUN, released)
+        .await
+        .expect("the chunk is released");
+    assert_eq!(sample(&page, DEADLINE), Some(0.0), "{page}");
+    assert_eq!(sample(&page, PUT_TIMEOUTS), Some(1.0), "{page}");
+    assert!(sample(&page, PUT_OKS).is_some_and(|n| n >= 1.0), "{page}");
+    let chunks = complete_chunks(&s3.keys());
+    assert!(!chunks.is_empty(), "nothing saved");
+    assert_covers(&chunks, 0, chunks.last().unwrap().1);
+    assert!(
+        writer.wait(Duration::from_millis(10)).await.is_none(),
+        "the writer exited"
+    );
+}
+
+#[tokio::test]
+async fn the_watchdog_never_stops_a_writer_idle_at_the_head() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start(24, vec![]).await;
+
+    // the floor is 1 s, far shorter than the idle time at the head
+    let mut writer = Writer::spawn_with(s3_addr, ingest_addr, 0, None, &["--stall-timeout", "1"]);
+
+    assert!(writer.wait(Duration::from_secs(8)).await.is_none(), "the writer exited");
+    let chunks = complete_chunks(&s3.keys());
+    assert!(!chunks.is_empty(), "nothing saved");
+    assert_covers(&chunks, 0, chunks.last().unwrap().1);
 }
