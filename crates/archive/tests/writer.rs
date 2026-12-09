@@ -353,8 +353,19 @@ async fn the_watchdog_never_stops_a_writer_idle_at_the_head() {
     let (s3, s3_addr) = FakeS3::start().await;
     let (_ingest, ingest_addr) = FakeIngest::start(24, vec![]).await;
 
-    // the floor is 1 s, far shorter than the idle time at the head
-    let mut writer = Writer::spawn_with(s3_addr, ingest_addr, 0, None, &["--stall-timeout", "1"]);
+    // a 1 s floor and S3 bounds of about 1 s: a chunk left in hand by mistake would trip the
+    // watchdog well within the observation time, so only a released chunk passes
+    let args = [
+        "--stall-timeout",
+        "1",
+        "--s3-timeout-base",
+        "1",
+        "--s3-max-attempts",
+        "1",
+        "--s3-min-upload-rate",
+        "1000000000"
+    ];
+    let mut writer = Writer::spawn_with(s3_addr, ingest_addr, 0, None, &args);
 
     assert!(writer.wait(Duration::from_secs(8)).await.is_none(), "the writer exited");
     let chunks = complete_chunks(&s3.keys());
