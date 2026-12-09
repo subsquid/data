@@ -123,6 +123,25 @@ async fn reconnects_from_the_next_block_after_a_cut_mid_line() {
 }
 
 #[tokio::test]
+async fn reconnects_after_a_close_delimited_response_ends_mid_line() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let script = vec![Behaviour::CutMidLineAfter(15)];
+    let (ingest, ingest_addr) = FakeIngest::start_close_delimited(1000, script).await;
+
+    let status = Writer::spawn(s3_addr, ingest_addr, 0, Some(59))
+        .wait(RUN)
+        .await
+        .expect("exits");
+
+    // with no length or chunk framing a cut looks like a clean end; the half line it leaves
+    // has no newline, so it is a cut, not a bad block
+    assert!(status.success(), "{status}");
+    assert_covers(&complete_chunks(&s3.keys()), 0, 59);
+    assert_stored_blocks(&s3, 0, 59);
+    assert_eq!(ingest.requests(), vec![(0, Some(59)), (15, Some(59))]);
+}
+
+#[tokio::test]
 async fn polls_again_when_the_ingest_has_no_more_blocks() {
     let (s3, s3_addr) = FakeS3::start().await;
     // the ingest has blocks 0..=24 only; at the head the writer asks again, it does not exit
@@ -153,47 +172,100 @@ async fn fails_when_the_first_request_gets_an_http_error() {
     assert!(complete_chunks(&s3.keys()).is_empty());
 }
 
-/// Current behaviour, a defect: after the first block every stream error is retried every 5 s,
-/// an unparseable line included, so the writer never stops. Plan step 1b′ makes it fatal.
 #[tokio::test]
-async fn currently_retries_an_unparseable_line_forever() {
+async fn retries_when_the_first_response_breaks_before_any_block() {
     let (s3, s3_addr) = FakeS3::start().await;
-    let script = (0..20).map(|_| Behaviour::BadLineAt(5)).collect();
+    let script = vec![Behaviour::ResetAfter(0), Behaviour::CutMidLineAfter(0)];
     let (ingest, ingest_addr) = FakeIngest::start(1000, script).await;
 
-    let mut writer = Writer::spawn(s3_addr, ingest_addr, 0, Some(59));
+    let status = Writer::spawn(s3_addr, ingest_addr, 0, Some(59))
+        .wait(RUN)
+        .await
+        .expect("exits");
 
-    assert!(
-        writer.wait(Duration::from_secs(12)).await.is_none(),
-        "the writer exited"
-    );
-    let requests = ingest.requests();
-    assert!(requests.len() >= 3, "{requests:?}");
-    // stuck on the same block, not skipping past it
-    assert!(requests[1..].iter().all(|&(from, _)| from == 5), "{requests:?}");
+    // e.g. a service at the head whose socket timeout closes an empty response
+    assert!(status.success(), "{status}");
+    assert_covers(&complete_chunks(&s3.keys()), 0, 59);
+    assert_stored_blocks(&s3, 0, 59);
+    assert_eq!(ingest.requests(), vec![(0, Some(59)); 3]);
+}
+
+#[tokio::test]
+async fn retries_an_http_error_once_a_request_has_succeeded() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let script = vec![Behaviour::ResetAfter(15), Behaviour::Status(503)];
+    let (ingest, ingest_addr) = FakeIngest::start(1000, script).await;
+
+    let status = Writer::spawn(s3_addr, ingest_addr, 0, Some(59))
+        .wait(RUN)
+        .await
+        .expect("exits");
+
+    assert!(status.success(), "{status}");
+    assert_covers(&complete_chunks(&s3.keys()), 0, 59);
+    assert_stored_blocks(&s3, 0, 59);
+    assert_eq!(ingest.requests(), vec![(0, Some(59)), (15, Some(59)), (15, Some(59))]);
+}
+
+#[tokio::test]
+async fn fails_on_a_line_that_is_not_a_block() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let (ingest, ingest_addr) = FakeIngest::start(1000, vec![Behaviour::BadLineAt(5)]).await;
+
+    let status = Writer::spawn(s3_addr, ingest_addr, 0, Some(59))
+        .wait(RUN)
+        .await
+        .expect("exits");
+
+    // reading it again would give the same line: a restart is the honest outcome
+    assert!(!status.success(), "{status}");
+    assert_eq!(ingest.requests().len(), 1, "{:?}", ingest.requests());
     let _ = s3;
 }
 
-/// Current behaviour, a defect: a PUT that lands but whose response never comes blocks the
-/// writer forever, with no error. Plan step 1b bounds it.
 #[tokio::test]
-async fn currently_hangs_when_a_put_response_never_comes() {
+async fn retries_a_put_whose_response_never_comes() {
     let (s3, s3_addr) = FakeS3::start().await;
-    s3.hang_puts("blocks.parquet", usize::MAX);
+    s3.hang_puts("blocks.parquet", 1);
     let (_ingest, ingest_addr) = FakeIngest::start(1000, vec![]).await;
 
-    let mut writer = Writer::spawn(s3_addr, ingest_addr, 0, Some(59));
+    let started = std::time::Instant::now();
+    let status = Writer::spawn_with(s3_addr, ingest_addr, 0, Some(59), &["--s3-timeout-base", "2"])
+        .wait(RUN)
+        .await
+        .expect("exits");
 
-    assert!(
-        writer.wait(Duration::from_secs(15)).await.is_none(),
-        "the writer exited"
-    );
-    let puts_of_marker = s3
+    assert!(status.success(), "{status}");
+    let chunks = complete_chunks(&s3.keys());
+    assert_covers(&chunks, 0, 59);
+    assert_stored_blocks(&s3, 0, 59);
+    let marker_puts = s3
         .events()
         .iter()
         .filter(|e| matches!(e, Event::Put(k) if k.ends_with("blocks.parquet")))
         .count();
-    assert_eq!(puts_of_marker, 1, "the first marker PUT should be the only one");
-    let first = s3.keys().into_iter().find(|k| k.ends_with("blocks.parquet")).unwrap();
-    assert!(parse_chunk_dir(first.rsplit_once('/').unwrap().0).is_some());
+    assert_eq!(marker_puts, chunks.len() + 1, "one marker PUT retried");
+    assert!(started.elapsed() >= Duration::from_secs(2), "no attempt timed out");
+}
+
+#[tokio::test]
+async fn fails_when_put_responses_never_come() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    s3.hang_puts("blocks.parquet", usize::MAX);
+    let (_ingest, ingest_addr) = FakeIngest::start(1000, vec![]).await;
+
+    let args = ["--s3-timeout-base", "1", "--s3-max-attempts", "2"];
+    let status = Writer::spawn_with(s3_addr, ingest_addr, 0, Some(59), &args)
+        .wait(RUN)
+        .await
+        .expect("exits instead of hanging");
+
+    assert!(!status.success(), "{status}");
+    let marker_puts = s3
+        .events()
+        .iter()
+        .filter(|e| matches!(e, Event::Put(k) if k.ends_with("blocks.parquet")))
+        .count();
+    assert_eq!(marker_puts, 2, "one PUT per attempt");
+    assert!(parse_chunk_dir(s3.keys()[0].rsplit_once('/').unwrap().0).is_some());
 }

@@ -1,7 +1,8 @@
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, ensure};
 use async_trait::async_trait;
+pub use s3::S3Options;
 use url::Url;
 
 use crate::fs::{local::LocalFs, s3::S3Fs};
@@ -22,7 +23,7 @@ pub trait Fs {
     async fn delete(&self, path: &str) -> anyhow::Result<()>;
 }
 
-pub async fn create_fs(url: &str) -> anyhow::Result<FSRef> {
+pub async fn create_fs(url: &str, s3_options: S3Options) -> anyhow::Result<FSRef> {
     match Url::parse(url) {
         Ok(u) => {
             if u.scheme() == "s3" {
@@ -30,14 +31,29 @@ pub async fn create_fs(url: &str) -> anyhow::Result<FSRef> {
 
                 let bucket = u.host_str().ok_or_else(|| anyhow!("bucket is missing in {}", url))?;
 
-                let mut config_loader = aws_config::from_env();
+                // Every call is bounded: without these, a request whose response is lost (the
+                // object may well have landed) waits forever and the writer stops silently.
+                // A timed-out attempt is retried; the last failure ends the process.
+                let mut config_loader = aws_config::from_env()
+                    .timeout_config(
+                        aws_config::timeout::TimeoutConfig::builder()
+                            .connect_timeout(Duration::from_secs(5))
+                            // lists and deletes; each PUT gets its own, scaled to its size
+                            .operation_attempt_timeout(s3_options.attempt_timeout_base)
+                            .build()
+                    )
+                    .retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(s3_options.max_attempts))
+                    // explicit rather than left to the behaviour version; default grace period
+                    .stalled_stream_protection(
+                        aws_config::stalled_stream_protection::StalledStreamProtectionConfig::enabled().build()
+                    );
                 if let Ok(s3_endpoint) = std::env::var("AWS_S3_ENDPOINT") {
                     config_loader = config_loader.endpoint_url(s3_endpoint);
                 }
                 let config = config_loader.load().await;
                 let s3_client = aws_sdk_s3::Client::new(&config);
 
-                let fs = S3Fs::new(s3_client, bucket.to_string()).cd(u.path());
+                let fs = S3Fs::new(s3_client, bucket.to_string(), s3_options).cd(u.path());
                 Ok(fs)
             } else {
                 bail!("unsupported protocol - {}", u.scheme())
