@@ -1,5 +1,5 @@
-//! A fake ingest data service: answers `POST /` with `{from, to}` by streaming Hyperliquid fills
-//! blocks (with no fills) as NDJSON. Each request follows the next scripted behaviour, then
+//! A fake ingest data service: answers `POST /` with `{from, to}` by streaming blocks as NDJSON,
+//! Hyperliquid fills blocks (with no fills) unless the test supplies its own lines. Each request follows the next scripted behaviour, then
 //! `Behaviour::Normal`.
 
 use std::{
@@ -44,6 +44,7 @@ struct BlockRange {
 
 struct Inner {
     last_available: u64,
+    block_line: fn(u64) -> String,
     script: VecDeque<Behaviour>,
     requests: Vec<(u64, Option<u64>)>
 }
@@ -56,9 +57,19 @@ pub struct FakeIngest {
 impl FakeIngest {
     /// Serves blocks `0..=last_available`
     pub async fn start(last_available: u64, script: Vec<Behaviour>) -> (FakeIngest, SocketAddr) {
+        FakeIngest::start_with_blocks(last_available, script, block_line).await
+    }
+
+    /// Like `start`, but block `n` is the line `block_line(n)` (one JSON block and a newline)
+    pub async fn start_with_blocks(
+        last_available: u64,
+        script: Vec<Behaviour>,
+        block_line: fn(u64) -> String
+    ) -> (FakeIngest, SocketAddr) {
         let ingest = FakeIngest {
             inner: Arc::new(Mutex::new(Inner {
                 last_available,
+                block_line,
                 script: script.into(),
                 requests: Vec::new()
             }))
@@ -78,6 +89,7 @@ impl FakeIngest {
         let ingest = FakeIngest {
             inner: Arc::new(Mutex::new(Inner {
                 last_available,
+                block_line,
                 script: script.into(),
                 requests: Vec::new()
             }))
@@ -120,12 +132,13 @@ pub fn block_line(number: u64) -> String {
 }
 
 async fn handle(State(ingest): State<FakeIngest>, Json(range): Json<BlockRange>) -> Response {
-    let (behaviour, last_available) = {
+    let (behaviour, last_available, block_line) = {
         let mut inner = ingest.inner.lock().unwrap();
         inner.requests.push((range.from, range.to));
         (
             inner.script.pop_front().unwrap_or(Behaviour::Normal),
-            inner.last_available
+            inner.last_available,
+            inner.block_line
         )
     };
     let last = range.to.map_or(last_available, |to| to.min(last_available));
@@ -180,12 +193,13 @@ async fn serve_close_delimited(ingest: FakeIngest, mut socket: tokio::net::TcpSt
     }
     let range: BlockRange = serde_json::from_slice(&request[head_len..head_len + body_len]).unwrap();
 
-    let (behaviour, last_available) = {
+    let (behaviour, last_available, block_line) = {
         let mut inner = ingest.inner.lock().unwrap();
         inner.requests.push((range.from, range.to));
         (
             inner.script.pop_front().unwrap_or(Behaviour::Normal),
-            inner.last_available
+            inner.last_available,
+            inner.block_line
         )
     };
     let last = range.to.map_or(last_available, |to| to.min(last_available));

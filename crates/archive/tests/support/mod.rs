@@ -13,8 +13,8 @@ use tokio::process::{Child, Command};
 
 pub const BUCKET: &str = "test-bucket";
 
-/// The archive writer binary, pointed at a fake S3 and a fake ingest; writes Hyperliquid fills
-/// chunks of about 10 blocks.
+/// The archive writer binary, pointed at a fake S3 and a fake ingest; writes chunks of about 10
+/// rows (Hyperliquid fills unless spawned for another kind).
 pub struct Writer {
     child: Child
 }
@@ -31,13 +31,25 @@ impl Writer {
         last_block: Option<u64>,
         extra_args: &[&str]
     ) -> Writer {
+        Writer::spawn_kind_with("hyperliquid-fills", s3, ingest, first_block, last_block, extra_args)
+    }
+
+    /// Like `spawn_with`, for the dataset kind `network_kind` (a `--network-kind` value)
+    pub fn spawn_kind_with(
+        network_kind: &str,
+        s3: SocketAddr,
+        ingest: SocketAddr,
+        first_block: u64,
+        last_block: Option<u64>,
+        extra_args: &[&str]
+    ) -> Writer {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_sqd-archive"));
         cmd.arg("--dest")
             .arg(format!("s3://{BUCKET}"))
             .arg("--src")
             .arg(format!("http://{ingest}/"))
             .arg("--network-kind")
-            .arg("hyperliquid-fills")
+            .arg(network_kind)
             .arg("--first-block")
             .arg(first_block.to_string())
             .arg("--max-num-rows")

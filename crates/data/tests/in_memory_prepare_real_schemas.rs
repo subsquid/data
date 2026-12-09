@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use arrow::{
     array::{Array, ArrayRef, AsArray},
+    datatypes::DataType,
     util::display::array_value_to_string
 };
 use serde::de::DeserializeOwned;
@@ -670,9 +671,12 @@ fn hyperliquid_replica_commands_real_schema_is_lossless() {
     );
 }
 
-#[test]
-fn evm_tempo_configurable_account_signatures_are_stored() {
-    let rlp = "0xf8d894cb5b1b4aac606ffe21b8d03bc08765170c72cfae";
+/// Tempo T14 configurable account signatures: the node sends them as RLP hex strings, in the
+/// `0x76` signature, inside a keychain signature, in `aaAuthorizationList` and in
+/// `keyAuthorization`. Blocks 52855031 (tempo-mainnet) and 45752197 (moderato) carry them.
+fn evm_tempo_configurable_account_block() -> Value {
+    let rlp = TEMPO_CONFIGURABLE_ACCOUNT_RLP;
+    let secp = json!({"type": "secp256k1", "r": hex(23), "s": hex(24), "yParity": 1});
     let tempo_tx = |index: u64, signature: Value, extra: Value| {
         let mut tx = json!({
             "transactionIndex": index,
@@ -691,57 +695,185 @@ fn evm_tempo_configurable_account_signatures_are_stored() {
         tx.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         tx
     };
-    let block_json = json!({
+    json!({
         "header": evm_header(),
         "transactions": [
             tempo_tx(0, json!(rlp), json!({
-                "aaAuthorizationList": [{"chainId": "0x1", "address": address(14), "nonce": 3, "signature": rlp}]
+                "aaAuthorizationList": [
+                    {"chainId": "0x1", "address": address(14), "nonce": 3, "signature": rlp},
+                    {"chainId": "0x1", "address": address(15), "nonce": 4, "signature": {
+                        "userAddress": address(16), "version": "v2", "signature": rlp
+                    }},
+                    {"chainId": "0x1", "address": address(17), "nonce": 5, "signature": secp}
+                ]
             })),
             tempo_tx(1, json!({"userAddress": address(13), "version": "v2", "signature": rlp}), json!({
-                "keyAuthorization": {"chainId": "0x1", "keyType": "secp256k1", "keyId": hex(25), "signature": rlp}
+                "keyAuthorization": {
+                    "chainId": "0x1", "keyType": "configurableAccount", "keyId": hex(25), "signature": rlp
+                }
             })),
-            tempo_tx(2, json!({"type": "secp256k1", "r": hex(23), "s": hex(24), "yParity": 1}), json!({}))
+            tempo_tx(2, secp.clone(), json!({
+                "keyAuthorization": {"chainId": "0x1", "keyType": "secp256k1", "keyId": hex(26), "signature": secp}
+            })),
+            {
+                "transactionIndex": 3,
+                "hash": hex(103),
+                "nonce": 3,
+                "from": address(103),
+                "to": address(11),
+                "input": "0x",
+                "value": "0x0",
+                "type": 2,
+                "gas": "0x5208",
+                "cumulativeGasUsed": "0x10000",
+                "gasUsed": "0x5208",
+                "logsBloom": "0x00",
+                "status": 1
+            }
         ]
-    });
+    })
+}
 
+const TEMPO_CONFIGURABLE_ACCOUNT_RLP: &str = "0xf8d894cb5b1b4aac606ffe21b8d03bc08765170c72cfae";
+
+const EVM_TABLES_OF_FOUR_TRANSACTIONS: &[(&str, usize)] = &[
+    ("blocks", 1),
+    ("transactions", 4),
+    ("logs", 0),
+    ("traces", 0),
+    ("statediffs", 0)
+];
+
+#[test]
+fn evm_tempo_configurable_account_signatures_are_lossless() {
+    // The archive writer prepares chunks through the spill path, hotblocks through memory.
+    assert_lossless(
+        EvmChunkBuilder::new(),
+        parse(evm_tempo_configurable_account_block()),
+        EVM_TABLES_OF_FOUR_TRANSACTIONS
+    );
+}
+
+#[test]
+fn evm_tempo_configurable_account_signatures_are_stored() {
+    let rlp = TEMPO_CONFIGURABLE_ACCOUNT_RLP;
     let mut builder = EvmChunkBuilder::new();
-    builder.push(&parse::<evm::Block>(block_json)).unwrap();
+    builder
+        .push(&parse::<evm::Block>(evm_tempo_configurable_account_block()))
+        .unwrap();
     let mut chunk = builder.prepare_in_memory().unwrap();
-    let transactions = chunk.get_mut("transactions").unwrap().read_record_batch(0, 3).unwrap();
+    let transactions = chunk.get_mut("transactions").unwrap().read_record_batch(0, 4).unwrap();
+
+    // the table is sorted by (sighash, to, ...): take the rows back in transaction order
+    let order: Vec<u32> = {
+        let index = transactions.column_by_name("transaction_index").unwrap();
+        let index = arrow::compute::cast(index, &DataType::UInt32).unwrap();
+        let index = index.as_primitive::<arrow::datatypes::UInt32Type>();
+        let mut order: Vec<u32> = (0..4).collect();
+        order.sort_by_key(|&row| index.value(row as usize));
+        order
+    };
+    let transactions =
+        arrow::compute::take_record_batch(&transactions, &arrow::array::UInt32Array::from(order)).unwrap();
 
     let field = |array: &ArrayRef, name: &str| array.as_struct().column_by_name(name).unwrap().clone();
     let value =
         |array: &ArrayRef, row: usize| (!array.is_null(row)).then(|| array_value_to_string(array, row).unwrap());
 
+    // the flattened signature struct: the new member is the last one, every member is nullable
     let signature = transactions.column_by_name("signature").unwrap().clone();
     let primitive = field(&signature, "primitive");
+    let DataType::Struct(members) = primitive.data_type() else {
+        panic!("signature.primitive is a struct")
+    };
+    assert_eq!(
+        members.iter().map(|f| f.name().as_str()).collect::<Vec<_>>(),
+        [
+            "sig_type",
+            "r",
+            "s",
+            "y_parity",
+            "v",
+            "pub_key_x",
+            "pub_key_y",
+            "pre_hash",
+            "webauthn_data",
+            "configurable_account"
+        ]
+    );
+    assert!(members.iter().all(|f| f.is_nullable()));
+    let key_signature = field(
+        &transactions.column_by_name("key_authorization").unwrap().clone(),
+        "signature"
+    );
+    assert_eq!(key_signature.data_type(), primitive.data_type());
+
     let sig_type = field(&primitive, "sig_type");
+    let r = field(&primitive, "r");
     let configurable_account = field(&primitive, "configurable_account");
     let user_address = field(&signature, "user_address");
+    let version = field(&signature, "version");
 
+    // 0: the bare form, nothing else set
     assert_eq!(value(&sig_type, 0).as_deref(), Some("configurableAccount"));
     assert_eq!(value(&configurable_account, 0).as_deref(), Some(rlp));
+    assert_eq!(value(&r, 0), None);
     assert_eq!(value(&user_address, 0), None);
+    assert_eq!(value(&version, 0), None);
 
+    // 1: inside a keychain signature
     assert_eq!(value(&sig_type, 1).as_deref(), Some("configurableAccount"));
     assert_eq!(value(&configurable_account, 1).as_deref(), Some(rlp));
     assert_eq!(value(&user_address, 1), Some(address(13)));
+    assert_eq!(value(&version, 1).as_deref(), Some("v2"));
 
+    // 2: a primitive signature keeps the new member null
     assert_eq!(value(&sig_type, 2).as_deref(), Some("secp256k1"));
+    assert_eq!(value(&r, 2), Some(hex(23)));
     assert_eq!(value(&configurable_account, 2), None);
 
+    // 3: not a Tempo transaction: the whole signature is null
+    assert!(signature.is_null(3));
+    assert!(primitive.is_null(3));
+    assert_eq!(value(&configurable_account, 3), None);
+
+    // key authorization: the bare form in row 1, a primitive in row 2, none in row 3
     let key_authorization = transactions.column_by_name("key_authorization").unwrap().clone();
-    let key_signature = field(&key_authorization, "signature");
+    assert_eq!(
+        value(&field(&key_authorization, "key_type"), 1).as_deref(),
+        Some("configurableAccount")
+    );
+    assert_eq!(
+        value(&field(&key_signature, "sig_type"), 1).as_deref(),
+        Some("configurableAccount")
+    );
     assert_eq!(
         value(&field(&key_signature, "configurable_account"), 1).as_deref(),
         Some(rlp)
     );
-
-    let aa_authorizations = transactions.column_by_name("aa_authorization_list").unwrap();
-    let aa_signature = field(aa_authorizations.as_list::<i32>().values(), "signature");
-    let aa_primitive = field(&aa_signature, "primitive");
+    assert_eq!(value(&field(&key_signature, "r"), 1), None);
     assert_eq!(
-        value(&field(&aa_primitive, "configurable_account"), 0).as_deref(),
-        Some(rlp)
+        value(&field(&key_signature, "sig_type"), 2).as_deref(),
+        Some("secp256k1")
     );
+    assert_eq!(value(&field(&key_signature, "configurable_account"), 2), None);
+    assert!(key_authorization.is_null(3));
+
+    // aaAuthorizationList of row 0: bare, inside a keychain, primitive
+    let aa_authorizations = transactions.column_by_name("aa_authorization_list").unwrap();
+    let aa_list = aa_authorizations.as_list::<i32>();
+    assert_eq!(aa_list.value_offsets(), &[0, 3, 3, 3, 3]);
+    let aa_signature = field(aa_list.values(), "signature");
+    let aa_primitive = field(&aa_signature, "primitive");
+    let aa_sig_type = field(&aa_primitive, "sig_type");
+    let aa_configurable_account = field(&aa_primitive, "configurable_account");
+    let aa_user_address = field(&aa_signature, "user_address");
+    assert_eq!(value(&aa_sig_type, 0).as_deref(), Some("configurableAccount"));
+    assert_eq!(value(&aa_configurable_account, 0).as_deref(), Some(rlp));
+    assert_eq!(value(&aa_user_address, 0), None);
+    assert_eq!(value(&aa_sig_type, 1).as_deref(), Some("configurableAccount"));
+    assert_eq!(value(&aa_configurable_account, 1).as_deref(), Some(rlp));
+    assert_eq!(value(&aa_user_address, 1), Some(address(16)));
+    assert_eq!(value(&aa_sig_type, 2).as_deref(), Some("secp256k1"));
+    assert_eq!(value(&aa_configurable_account, 2), None);
 }

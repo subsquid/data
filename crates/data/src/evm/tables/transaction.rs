@@ -48,8 +48,9 @@ struct_builder! {
     }
 }
 
-// TempoSignature = TempoPrimitiveSignature | TempoKeychainSignature.
-// `user_address` being non-null indicates a TempoKeychainSignature wrapper.
+// TempoSignature = TempoPrimitiveSignature | configurable account (RLP hex) | TempoKeychainSignature.
+// `user_address` being non-null indicates a TempoKeychainSignature wrapper; the signature it wraps
+// (primitive or configurable account) is in `primitive`.
 struct_builder! {
     TempoSigBuilder {
         primitive: TempoPrimSigBuilder,
