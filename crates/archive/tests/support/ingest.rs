@@ -27,6 +27,8 @@ pub enum Behaviour {
     StallAfter(usize),
     /// `n` blocks, then half of the next line, then the connection breaks
     CutMidLineAfter(usize),
+    /// `n` blocks, then the connection breaks between lines
+    ResetAfter(usize),
     /// `n` blocks, then a line that is not a block
     BadLineAfter(usize),
     /// An HTTP error status, no body
@@ -111,12 +113,9 @@ async fn handle(State(ingest): State<FakeIngest>, Json(range): Json<BlockRange>)
         Behaviour::CutMidLineAfter(n) => {
             let next = lines.clone().nth(n).expect("a block to cut");
             let half = Bytes::from(next[..next.len() / 2].to_string());
-            let tail = futures::stream::iter(vec![
-                Ok(half),
-                Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "cut")),
-            ]);
-            Body::from_stream(take(n).chain(tail))
+            Body::from_stream(take(n).chain(futures::stream::iter([Ok(half)])).chain(broken()))
         }
+        Behaviour::ResetAfter(n) => Body::from_stream(take(n).chain(broken())),
         Behaviour::BadLineAfter(n) => {
             let bad = futures::stream::iter(vec![Ok(Bytes::from_static(b"{\"not\":\"a block\"}\n"))]);
             Body::from_stream(take(n).chain(bad))
@@ -124,4 +123,14 @@ async fn handle(State(ingest): State<FakeIngest>, Json(range): Json<BlockRange>)
         Behaviour::Status(code) => return StatusCode::from_u16(code).unwrap().into_response()
     };
     (StatusCode::OK, [("content-type", "text/plain")], body).into_response()
+}
+
+/// Breaks the connection, after a pause: an error right after the data can make the server drop
+/// the connection before the response head and the data are flushed, which would test
+/// something else (a request that got no response at all)
+fn broken() -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> {
+    futures::stream::once(async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "cut"))
+    })
 }
