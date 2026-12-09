@@ -47,9 +47,10 @@ impl Writer {
 
     pub async fn start(&mut self) -> anyhow::Result<()> {
         while let Some(mut item) = self.chunk_receiver.recv().await {
-            metrics::PENDING_CHUNKS.set(self.chunk_receiver.len() as i64);
-            tracing::info!("writing {}", item.chunk.path());
+            // armed first: nothing between the receive and here may block unwatched
             self.watchdog.take(item.chunk.path());
+            metrics::PENDING_CHUNKS.dec();
+            tracing::info!("writing {}", item.chunk.path());
 
             let last_block = item.chunk.last_block;
             let target_dir = tempfile::tempdir()?.into_path();

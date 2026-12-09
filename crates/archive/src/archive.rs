@@ -86,6 +86,12 @@ pub async fn run(args: Cli) -> anyhow::Result<()> {
 
     let watchdog = Watchdog::new(Duration::from_secs(args.stall_timeout));
     watchdog.spawn(|stall| {
+        // the log and the normal exit (which flushes stdout) may block on a wedged output; the
+        // process ends anyway
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(10));
+            std::process::abort();
+        });
         tracing::error!(
             chunk = stall.chunk,
             phase = stall.phase,

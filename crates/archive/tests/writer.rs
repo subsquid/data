@@ -337,6 +337,8 @@ async fn exposes_the_chunk_in_hand_and_counts_a_timed_out_attempt() {
         .await
         .expect("the chunk is released");
     assert_eq!(sample(&page, DEADLINE), Some(0.0), "{page}");
+    // the chunks that queued up behind the hung PUT are all taken
+    assert_eq!(sample(&page, "sqd_writer_pending_chunks"), Some(0.0), "{page}");
     assert_eq!(sample(&page, PUT_TIMEOUTS), Some(1.0), "{page}");
     assert!(sample(&page, PUT_OKS).is_some_and(|n| n >= 1.0), "{page}");
     let chunks = complete_chunks(&s3.keys());
