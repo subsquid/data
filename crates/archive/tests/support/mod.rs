@@ -21,6 +21,16 @@ pub struct Writer {
 
 impl Writer {
     pub fn spawn(s3: SocketAddr, ingest: SocketAddr, first_block: u64, last_block: Option<u64>) -> Writer {
+        Writer::spawn_with(s3, ingest, first_block, last_block, &[])
+    }
+
+    pub fn spawn_with(
+        s3: SocketAddr,
+        ingest: SocketAddr,
+        first_block: u64,
+        last_block: Option<u64>,
+        extra_args: &[&str]
+    ) -> Writer {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_sqd-archive"));
         cmd.arg("--dest")
             .arg(format!("s3://{BUCKET}"))
@@ -39,6 +49,7 @@ impl Writer {
         if let Some(last_block) = last_block {
             cmd.arg("--last-block").arg(last_block.to_string());
         }
+        cmd.args(extra_args);
         cmd.env_clear()
             .env("AWS_S3_ENDPOINT", format!("http://{s3}"))
             .env("AWS_ACCESS_KEY_ID", "test")

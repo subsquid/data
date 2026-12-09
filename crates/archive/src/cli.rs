@@ -73,7 +73,20 @@ pub struct Cli {
 
     /// Whether to attach an index field to each record
     #[arg(long)]
-    pub attach_idx_field: bool
+    pub attach_idx_field: bool,
+
+    /// Per-attempt timeout of an S3 list or delete, and the fixed part of a PUT's, in seconds
+    #[arg(long, value_name = "SECS", default_value_t = 60, value_parser = value_parser!(u64).range(1..))]
+    pub s3_timeout_base: u64,
+
+    /// Slowest upload rate an S3 PUT attempt is allowed before it is timed out and retried, in
+    /// bytes per second
+    #[arg(long, value_name = "BYTES", default_value_t = 2_000_000, value_parser = value_parser!(u64).range(1..))]
+    pub s3_min_upload_rate: u64,
+
+    /// Attempts per S3 call, the first included
+    #[arg(long, value_name = "N", default_value_t = 5, value_parser = value_parser!(u32).range(1..))]
+    pub s3_max_attempts: u32
 }
 
 #[cfg(test)]

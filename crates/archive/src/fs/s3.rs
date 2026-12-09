@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{ensure, Context};
 use async_trait::async_trait;
@@ -6,19 +6,60 @@ use aws_sdk_s3::primitives::ByteStream;
 
 use crate::fs::{FSRef, Fs};
 
+/// Bounds of the S3 calls
+#[derive(Clone, Copy, Debug)]
+pub struct S3Options {
+    /// Per-attempt timeout of a list or delete, and the fixed part of a PUT's
+    pub attempt_timeout_base: Duration,
+    /// Slowest upload rate a PUT attempt is allowed, in bytes per second
+    pub min_upload_bytes_per_sec: u64,
+    /// Attempts per call, the first included
+    pub max_attempts: u32
+}
+
+impl S3Options {
+    /// Time allowed for one attempt to PUT `len` bytes
+    pub fn put_attempt_timeout(&self, len: usize) -> Duration {
+        self.attempt_timeout_base + Duration::from_secs_f64(len as f64 / self.min_upload_bytes_per_sec.max(1) as f64)
+    }
+}
+
 pub struct S3Fs {
     client: aws_sdk_s3::Client,
     bucket: String,
-    path: Vec<String>
+    path: Vec<String>,
+    options: S3Options
 }
 
 impl S3Fs {
-    pub fn new(s3_client: aws_sdk_s3::Client, bucket: String) -> Self {
+    pub fn new(s3_client: aws_sdk_s3::Client, bucket: String, options: S3Options) -> Self {
         Self {
             client: s3_client,
             bucket,
-            path: Vec::new()
+            path: Vec::new(),
+            options
         }
+    }
+
+    async fn put(&self, key: &str, body: Vec<u8>) -> anyhow::Result<()> {
+        let attempt_timeout = self.options.put_attempt_timeout(body.len());
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(body))
+            .customize()
+            .config_override(
+                aws_sdk_s3::config::Builder::default().timeout_config(
+                    aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                        .operation_attempt_timeout(attempt_timeout)
+                        .build()
+                )
+            )
+            .send()
+            .await
+            .with_context(|| format!("failed to upload s3://{}/{}", self.bucket, key))?;
+        Ok(())
     }
 
     fn resolve(&self, mut path: &str) -> Vec<String> {
@@ -80,18 +121,8 @@ impl S3Fs {
             if path.is_dir() {
                 Box::pin(self.upload_directory(&path, &dest_path)).await?;
             } else {
-                let mut file = tokio::fs::File::open(&path).await?;
-                let mut buffer = Vec::new();
-                tokio::io::copy(&mut file, &mut buffer).await?;
-                let byte_stream = ByteStream::from(buffer);
-
-                self.client
-                    .put_object()
-                    .bucket(&self.bucket)
-                    .body(byte_stream)
-                    .key(&self.resolve_item_key(&dest_path)?)
-                    .send()
-                    .await?;
+                let buffer = tokio::fs::read(&path).await?;
+                self.put(&self.resolve_item_key(&dest_path)?, buffer).await?;
             }
         }
 
@@ -105,7 +136,8 @@ impl Fs for S3Fs {
         Arc::new(Self {
             client: self.client.clone(),
             bucket: self.bucket.clone(),
-            path: self.resolve(path)
+            path: self.resolve(path),
+            options: self.options
         })
     }
 
@@ -161,18 +193,8 @@ impl Fs for S3Fs {
             self.upload_directory(local_src, &dest_key).await?;
             tokio::fs::remove_dir_all(local_src).await?;
         } else {
-            let mut file = tokio::fs::File::open(local_src).await?;
-            let mut buffer = Vec::new();
-            tokio::io::copy(&mut file, &mut buffer).await?;
-            let byte_stream = ByteStream::from(buffer);
-
-            self.client
-                .put_object()
-                .bucket(&self.bucket)
-                .body(byte_stream)
-                .key(&dest_key)
-                .send()
-                .await?;
+            let buffer = tokio::fs::read(local_src).await?;
+            self.put(&dest_key, buffer).await?;
             tokio::fs::remove_file(local_src).await?;
         }
 
@@ -214,5 +236,23 @@ impl Fs for S3Fs {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::S3Options;
+
+    #[test]
+    fn put_attempt_timeout_scales_with_size() {
+        let options = S3Options {
+            attempt_timeout_base: Duration::from_secs(60),
+            min_upload_bytes_per_sec: 2_000_000,
+            max_attempts: 5
+        };
+        assert_eq!(options.put_attempt_timeout(0), Duration::from_secs(60));
+        assert_eq!(options.put_attempt_timeout(500_000_000), Duration::from_secs(310));
     }
 }

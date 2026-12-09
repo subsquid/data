@@ -12,7 +12,7 @@ use sqd_primitives::BlockNumber;
 
 use crate::{
     cli::{Cli, NetworkKind},
-    fs::create_fs,
+    fs::{create_fs, S3Options},
     ingest::ingest_from_service,
     layout::Layout,
     metrics,
@@ -27,7 +27,15 @@ pub async fn run(args: Cli) -> anyhow::Result<()> {
         "--first-block is greater than --last-block"
     );
 
-    let fs = create_fs(&args.dest).await?;
+    let fs = create_fs(
+        &args.dest,
+        S3Options {
+            attempt_timeout_base: Duration::from_secs(args.s3_timeout_base),
+            min_upload_bytes_per_sec: args.s3_min_upload_rate,
+            max_attempts: args.s3_max_attempts
+        }
+    )
+    .await?;
     let layout = Layout::new(fs.clone());
 
     let chunk_tracker = layout
