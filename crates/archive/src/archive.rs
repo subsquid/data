@@ -12,12 +12,13 @@ use sqd_primitives::BlockNumber;
 
 use crate::{
     cli::{Cli, NetworkKind},
-    fs::create_fs,
+    fs::{create_fs, S3Options},
     ingest::ingest_from_service,
     layout::Layout,
     metrics,
     proc::Proc,
     server::run_server,
+    watchdog::Watchdog,
     writer::Writer
 };
 
@@ -27,7 +28,15 @@ pub async fn run(args: Cli) -> anyhow::Result<()> {
         "--first-block is greater than --last-block"
     );
 
-    let fs = create_fs(&args.dest).await?;
+    let fs = create_fs(
+        &args.dest,
+        S3Options {
+            attempt_timeout_base: Duration::from_secs(args.s3_timeout_base),
+            min_upload_bytes_per_sec: args.s3_min_upload_rate,
+            max_attempts: args.s3_max_attempts
+        }
+    )
+    .await?;
     let layout = Layout::new(fs.clone());
 
     let chunk_tracker = layout
@@ -75,9 +84,26 @@ pub async fn run(args: Cli) -> anyhow::Result<()> {
         NetworkKind::Tron => proc!(TronChunkBuilder::default())
     };
 
+    let watchdog = Watchdog::new(Duration::from_secs(args.stall_timeout));
+    watchdog.spawn(|stall| {
+        // the log and the normal exit (which flushes stdout) may block on a wedged output; the
+        // process ends anyway
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(10));
+            std::process::abort();
+        });
+        tracing::error!(
+            chunk = stall.chunk,
+            phase = stall.phase,
+            elapsed_secs = stall.elapsed.as_secs(),
+            "the uploader holds a chunk past its deadline, exiting"
+        );
+        std::process::exit(1);
+    });
+
     let attach_idx_field = args.attach_idx_field;
     let write_task = tokio::spawn(async move {
-        let mut writer = Writer::new(fs, chunk_receiver, attach_idx_field);
+        let mut writer = Writer::new(fs, chunk_receiver, attach_idx_field, watchdog);
         writer.start().await
     });
 

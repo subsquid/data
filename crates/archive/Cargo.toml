@@ -9,7 +9,10 @@ arrow = { workspace = true }
 async-stream = { workspace = true }
 async-trait = "0.1.83"
 aws-config = { version = "1.5.9", features = ["behavior-version-latest"] }
+bytes = { workspace = true }
 aws-sdk-s3 = { version = "1.59.0", features = ["rt-tokio"] }
+aws-smithy-runtime-api = "1.7.3"
+aws-smithy-types = "1.2.13"
 axum = { workspace = true }
 clap = { version = "4.5.9", features = ["derive"] }
 futures = { workspace = true }
@@ -33,3 +36,12 @@ url = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+arrow = { workspace = true }
+axum = { workspace = true }
+futures = { workspace = true }
+parquet = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["full"] }
+url = { workspace = true }

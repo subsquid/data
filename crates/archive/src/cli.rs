@@ -44,7 +44,15 @@ pub struct Cli {
     pub max_num_rows: usize,
 
     /// Check if block parent hash matches previous block hash
-    #[arg(long, require_equals = false, num_args = 0..=1, default_value_t = true)]
+    /// (on when omitted or given bare; `--validate-chain-continuity=false` turns it off)
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        require_equals = true,
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true"
+    )]
     pub validate_chain_continuity: bool,
 
     /// Network kind
@@ -65,5 +73,70 @@ pub struct Cli {
 
     /// Whether to attach an index field to each record
     #[arg(long)]
-    pub attach_idx_field: bool
+    pub attach_idx_field: bool,
+
+    /// Per-attempt timeout of an S3 list or delete, and the fixed part of a PUT's, in seconds
+    #[arg(long, value_name = "SECS", default_value_t = 120, value_parser = value_parser!(u64).range(1..))]
+    pub s3_timeout_base: u64,
+
+    /// Slowest upload rate an S3 PUT attempt is allowed before it is timed out and retried, in
+    /// bytes per second
+    #[arg(long, value_name = "BYTES", default_value_t = 524_288, value_parser = value_parser!(u64).range(1..))]
+    pub s3_min_upload_rate: u64,
+
+    /// Attempts per S3 call, the first included
+    #[arg(long, value_name = "N", default_value_t = 5, value_parser = value_parser!(u32).range(1..))]
+    pub s3_max_attempts: u32,
+
+    /// Least time the uploader may hold one chunk before the process ends with an error, in
+    /// seconds. Large chunks get more: the bound grows with the time their uploads may take,
+    /// retries included
+    #[arg(long, value_name = "SECS", default_value_t = 3 * 3600, value_parser = value_parser!(u64).range(1..))]
+    pub stall_timeout: u64
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::Cli;
+
+    fn parse(extra: &[&str]) -> Cli {
+        let base = [
+            "sqd-archive",
+            "--src",
+            "http://localhost:3000",
+            "--dest",
+            "/tmp/x",
+            "--network-kind",
+            "evm"
+        ];
+        Cli::try_parse_from(base.iter().chain(extra)).unwrap()
+    }
+
+    #[test]
+    fn definition_is_consistent() {
+        // clap checks this only in debug builds, where an inconsistent argument panics at startup
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn chain_continuity_validation_is_on_unless_turned_off() {
+        assert!(parse(&[]).validate_chain_continuity);
+        assert!(parse(&["--validate-chain-continuity"]).validate_chain_continuity);
+        // the solana chart passes it bare, followed by more arguments
+        let cli = parse(&["--validate-chain-continuity", "--json-log"]);
+        assert!(cli.validate_chain_continuity && cli.json_log);
+        assert!(parse(&["--validate-chain-continuity=true"]).validate_chain_continuity);
+        assert!(!parse(&["--validate-chain-continuity=false"]).validate_chain_continuity);
+    }
+
+    #[test]
+    fn s3_bounds_are_generous_by_default() {
+        let cli = parse(&[]);
+        assert_eq!(cli.s3_timeout_base, 120);
+        assert_eq!(cli.s3_min_upload_rate, 512 * 1024);
+        assert_eq!(cli.s3_max_attempts, 5);
+        assert_eq!(cli.stall_timeout, 3 * 3600);
+    }
 }
