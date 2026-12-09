@@ -123,6 +123,25 @@ async fn reconnects_from_the_next_block_after_a_cut_mid_line() {
 }
 
 #[tokio::test]
+async fn reconnects_after_a_close_delimited_response_ends_mid_line() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let script = vec![Behaviour::CutMidLineAfter(15)];
+    let (ingest, ingest_addr) = FakeIngest::start_close_delimited(1000, script).await;
+
+    let status = Writer::spawn(s3_addr, ingest_addr, 0, Some(59))
+        .wait(RUN)
+        .await
+        .expect("exits");
+
+    // with no length or chunk framing a cut looks like a clean end; the half line it leaves
+    // has no newline, so it is a cut, not a bad block
+    assert!(status.success(), "{status}");
+    assert_covers(&complete_chunks(&s3.keys()), 0, 59);
+    assert_stored_blocks(&s3, 0, 59);
+    assert_eq!(ingest.requests(), vec![(0, Some(59)), (15, Some(59))]);
+}
+
+#[tokio::test]
 async fn polls_again_when_the_ingest_has_no_more_blocks() {
     let (s3, s3_addr) = FakeS3::start().await;
     // the ingest has blocks 0..=24 only; at the head the writer asks again, it does not exit
