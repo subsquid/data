@@ -5047,7 +5047,7 @@ dependencies = [
 [[package]]
 name = "sqd-metadata"
 version = "0.1.0"
-source = "git+https://github.com/subsquid/sqd-query-engine?rev=fee829e5a260204c4b27a65698395b47a6f3ac2f#fee829e5a260204c4b27a65698395b47a6f3ac2f"
+source = "git+https://github.com/subsquid/sqd-query-engine?rev=31f556a3030155f493625423e5c6c2169c187854#31f556a3030155f493625423e5c6c2169c187854"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -5111,7 +5111,7 @@ dependencies = [
 [[package]]
 name = "sqd-query-engine"
 version = "0.1.0"
-source = "git+https://github.com/subsquid/sqd-query-engine?rev=fee829e5a260204c4b27a65698395b47a6f3ac2f#fee829e5a260204c4b27a65698395b47a6f3ac2f"
+source = "git+https://github.com/subsquid/sqd-query-engine?rev=31f556a3030155f493625423e5c6c2169c187854#31f556a3030155f493625423e5c6c2169c187854"
 dependencies = [
  "anyhow",
  "arrow",

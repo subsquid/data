@@ -32,7 +32,7 @@ sqd-dataset = { path = "../dataset" }
 sqd-polars = { path = "../polars" }
 sqd-primitives = { path = "../primitives", features = ["serde", "valuable"] }
 sqd-query = { path = "../query", features = ["storage"] }
-sqd-query-engine = { git = "https://github.com/subsquid/sqd-query-engine", rev = "fee829e5a260204c4b27a65698395b47a6f3ac2f" }
+sqd-query-engine = { git = "https://github.com/subsquid/sqd-query-engine", rev = "31f556a3030155f493625423e5c6c2169c187854" }
 sqd-storage = { path = "../storage" }
 tikv-jemallocator = "0.6.0"
 tokio = { workspace = true, features = ["full"] }
