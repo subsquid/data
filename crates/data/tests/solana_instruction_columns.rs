@@ -26,7 +26,16 @@ const ACCOUNTS: [&str; 3] = [
 /// Lengths around every discriminator width, plus long data where base58 decoding is costly.
 const DATA_LENGTHS: [usize; 14] = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 40, 300, 3000];
 
+/// The 8-byte Anchor event discriminator, the prefix the builder's `b9` branch looks for.
+const ANCHOR_EVENT_DISCRIMINATOR: [u8; 8] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d];
+
 fn instruction_data(index: usize) -> Vec<u8> {
+    if index % 25 == 0 {
+        // Anchor event data: the discriminator, then bytes 8.. including the `b9` byte.
+        let mut data = ANCHOR_EVENT_DISCRIMINATOR.to_vec();
+        data.extend((0..(index % 40 + 2)).map(|i| (index + i) as u8));
+        return data;
+    }
     let len = DATA_LENGTHS[index % DATA_LENGTHS.len()];
     // Deterministic bytes that differ per instruction, so every data string is unique.
     let mut state = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -140,6 +149,14 @@ fn discriminator_columns_match_a_full_decode_for_every_instruction() {
 
     let batch = build_instructions_table(&[block]).unwrap();
     assert_eq!(batch.num_rows(), COUNT);
+    assert_eq!(
+        expected
+            .values()
+            .filter(|b| b.starts_with(&ANCHOR_EVENT_DISCRIMINATOR))
+            .count(),
+        COUNT / 25,
+        "the input must include Anchor event data for the b9 branch"
+    );
 
     let data = string_values(column(&batch, "data"));
     for (row, data) in data.iter().enumerate() {
@@ -166,7 +183,9 @@ fn discriminator_columns_match_a_full_decode_for_every_instruction() {
                 "d{n}, row {row}"
             );
         }
-        // The current `b9` condition never matches (see the builder); pinned as is.
+        // Known defect, pinned on purpose: the builder compares the 8 decoded bytes with the
+        // 16-character string "e445a52e51cb9a1d", which never matches, so `b9` is null even for
+        // the Anchor event discriminator rows. A fix of that comparison must update this check.
         assert_eq!(primitive!(column(&batch, "b9"), UInt8Type, row), None);
         assert_eq!(
             primitive!(column(&batch, "data_size"), UInt64Type, row),
