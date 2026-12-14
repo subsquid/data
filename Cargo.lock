@@ -4836,6 +4836,7 @@ dependencies = [
  "arrow",
  "bs58",
  "libc",
+ "rayon",
  "serde",
  "serde_json",
  "sqd-array",
