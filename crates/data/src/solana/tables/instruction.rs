@@ -118,6 +118,16 @@ table_builder! {
 
 impl InstructionBuilder {
     pub fn push(&mut self, block: &Block, row: &Instruction) -> anyhow::Result<()> {
+        self.push_decoded(block, row, decode_discriminator_bytes(row))
+    }
+
+    /// `data` is `decode_discriminator_bytes(row)`. Its error comes after the account errors, as in `push`.
+    pub(super) fn push_decoded(
+        &mut self,
+        block: &Block,
+        row: &Instruction,
+        data: anyhow::Result<DiscriminatorBytes>
+    ) -> anyhow::Result<()> {
         self.block_number.append(block.header.number);
         self.transaction_index.append(row.transaction_index);
 
@@ -185,9 +195,8 @@ impl InstructionBuilder {
         self.has_dropped_log_messages.append(row.has_dropped_log_messages);
 
         // discriminators
-        let data = bs58::decode(&row.data)
-            .into_vec()
-            .context("failed to decode instruction data")?;
+        let data = data?;
+        let data = data.as_slice();
 
         macro_rules! desc {
             ($ty:ty) => {
@@ -229,5 +238,32 @@ impl InstructionBuilder {
         }
         self.accounts_bloom.append(bloom.bytes());
         Ok(())
+    }
+}
+
+/// Base58 decoding is quadratic in the data length, so it dominates Solana ingest.
+/// Only the leading bytes feed the discriminator columns, but base58 cannot decode a prefix.
+pub(super) fn decode_discriminator_bytes(row: &Instruction) -> anyhow::Result<DiscriminatorBytes> {
+    let data = bs58::decode(&row.data)
+        .into_vec()
+        .context("failed to decode instruction data")?;
+
+    let len = data.len().min(DiscriminatorBytes::MAX_LEN);
+    let mut bytes = [0; DiscriminatorBytes::MAX_LEN];
+    bytes[..len].copy_from_slice(&data[..len]);
+    Ok(DiscriminatorBytes { bytes, len })
+}
+
+/// A fixed-size copy, so a decoded batch does not keep each full decode buffer alive.
+pub(super) struct DiscriminatorBytes {
+    bytes: [u8; Self::MAX_LEN],
+    len: usize
+}
+
+impl DiscriminatorBytes {
+    const MAX_LEN: usize = 16;
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 }
