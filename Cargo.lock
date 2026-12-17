@@ -4921,7 +4921,6 @@ dependencies = [
  "bs58",
  "bs58-prefix",
  "libc",
- "rayon",
  "serde",
  "serde_json",
  "sqd-array",
