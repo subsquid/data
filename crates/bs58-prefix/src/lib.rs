@@ -37,7 +37,8 @@
 //! is `O(m + n^2 log M)` word operations for a prefix of `m` symbols; the
 //! worst case is `O(m + M^2)`. `COMPLEXITY.md` states and proves the bound.
 //!
-//! The `m` is [`first_bytes`] validating every symbol it is given.
+//! The `m` term is the cost of [`first_bytes`] validating every symbol it is
+//! given.
 //! [`first_bytes_lazy`] looks only at the symbols it needs, which is the
 //! better choice when holding a whole long string.
 
@@ -190,7 +191,8 @@ pub fn symbols_needed(encoded: &str, n: usize) -> Result<usize, Error> {
     let (mut lo, mut hi) = (0, total_len);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if first_bytes(&encoded[..mid], total_len, n)?.is_some() {
+        // Already validated above, so the probes need not scan their prefix again.
+        if first_bytes_lazy(&encoded[..mid], total_len, n)?.is_some() {
             hi = mid;
         } else {
             lo = mid + 1;
