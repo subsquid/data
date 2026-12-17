@@ -3,6 +3,7 @@ members = [
     "crates/archive",
     "crates/array",
     "crates/bds",
+    "crates/bs58-prefix",
     "crates/data",
     "crates/data-client",
     "crates/data-core",
