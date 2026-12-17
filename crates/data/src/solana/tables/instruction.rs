@@ -241,17 +241,38 @@ impl InstructionBuilder {
     }
 }
 
-/// Base58 decoding is quadratic in the data length, so it dominates Solana ingest.
-/// Only the leading bytes feed the discriminator columns, but base58 cannot decode a prefix.
+/// Only the leading bytes feed the discriminator columns. A full base58 decode is quadratic in
+/// the data length, so long data is not decoded in full: `bs58_prefix` finds the leading bytes
+/// exactly, at a cost linear in the length (every symbol is still validated).
 pub(super) fn decode_discriminator_bytes(row: &Instruction) -> anyhow::Result<DiscriminatorBytes> {
-    let data = bs58::decode(&row.data)
-        .into_vec()
-        .context("failed to decode instruction data")?;
+    const MAX_LEN: usize = DiscriminatorBytes::MAX_LEN;
+    let data = row.data.as_str();
 
-    let len = data.len().min(DiscriminatorBytes::MAX_LEN);
-    let mut bytes = [0; DiscriminatorBytes::MAX_LEN];
-    bytes[..len].copy_from_slice(&data[..len]);
+    let decoded = if data.len() <= SHORT_DATA_SYMBOLS {
+        decode_in_full(data)?
+    } else {
+        match bs58_prefix::first_bytes(data, data.len(), MAX_LEN) {
+            Ok(Some(bytes)) => bytes,
+            // Data shorter than `MAX_LEN` bytes. With the whole string given, `Ok(None)` does
+            // not happen; both are cheap to decode in full.
+            Ok(None) | Err(bs58_prefix::Error::OutOfRange { .. }) => decode_in_full(data)?,
+            Err(err) => return Err(err).context("failed to decode instruction data")
+        }
+    };
+
+    let len = decoded.len().min(MAX_LEN);
+    let mut bytes = [0; MAX_LEN];
+    bytes[..len].copy_from_slice(&decoded[..len]);
     Ok(DiscriminatorBytes { bytes, len })
+}
+
+/// Up to this many symbols a full decode is as cheap as the prefix search.
+const SHORT_DATA_SYMBOLS: usize = 64;
+
+fn decode_in_full(data: &str) -> anyhow::Result<Vec<u8>> {
+    bs58::decode(data)
+        .into_vec()
+        .context("failed to decode instruction data")
 }
 
 /// A fixed-size copy, so a decoded batch does not keep each full decode buffer alive.

@@ -4919,6 +4919,7 @@ dependencies = [
  "anyhow",
  "arrow",
  "bs58",
+ "bs58-prefix",
  "libc",
  "rayon",
  "serde",
