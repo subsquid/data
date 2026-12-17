@@ -24,7 +24,8 @@ const ACCOUNTS: [&str; 3] = [
 ];
 
 /// Lengths around every discriminator width, plus long data where base58 decoding is costly.
-const DATA_LENGTHS: [usize; 14] = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 40, 300, 3000];
+/// 3910 bytes encode to the longest instruction data seen on mainnet, about 5340 symbols.
+const DATA_LENGTHS: [usize; 15] = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 40, 300, 3000, 3910];
 
 /// The 8-byte Anchor event discriminator, the prefix the builder's `b9` branch looks for.
 const ANCHOR_EVENT_DISCRIMINATOR: [u8; 8] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d];
@@ -37,6 +38,19 @@ fn instruction_data(index: usize) -> Vec<u8> {
         return data;
     }
     let len = DATA_LENGTHS[index % DATA_LENGTHS.len()];
+    if index % 25 == 12 {
+        // Leading zero bytes encode as leading '1' symbols, outside the base58 integer. Every
+        // fifth such input is all zeros, the rest continue with ordinary bytes.
+        let mut data = vec![0; 1 + (index / 25) % 20];
+        if (index / 25) % 5 != 0 {
+            data.extend(pseudo_random_bytes(index, len));
+        }
+        return data;
+    }
+    pseudo_random_bytes(index, len)
+}
+
+fn pseudo_random_bytes(index: usize, len: usize) -> Vec<u8> {
     // Deterministic bytes that differ per instruction, so every data string is unique.
     let mut state = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (0..len)
@@ -157,6 +171,14 @@ fn discriminator_columns_match_a_full_decode_for_every_instruction() {
         COUNT / 25,
         "the input must include Anchor event data for the b9 branch"
     );
+    assert!(
+        expected.values().filter(|b| b.first() == Some(&0)).count() >= COUNT / 25,
+        "the input must include data with leading zero bytes"
+    );
+    assert!(
+        expected.values().any(|b| b.len() == 3910),
+        "the input must include the longest instruction data"
+    );
 
     let data = string_values(column(&batch, "data"));
     for (row, data) in data.iter().enumerate() {
@@ -204,11 +226,34 @@ fn invalid_base58_instruction_data_fails_the_block() {
     let block: Block = serde_json::from_value(block_json(instructions)).unwrap();
 
     let mut builder = SolanaChunkBuilder::new();
-    let err = builder.push(&block).err().expect("push must fail");
+    let err = builder.push(&block).expect_err("push must fail");
     assert!(
         format!("{err:#}").contains("failed to decode instruction data"),
         "unexpected error: {err:#}"
     );
+}
+
+#[test]
+fn invalid_base58_symbol_late_in_long_instruction_data_fails_the_block() {
+    // Only the first 16 bytes feed the columns, but a bad symbol anywhere must still fail the
+    // block: at the end of the string, and well past the symbols those bytes depend on.
+    for position in [5339, 100] {
+        let mut data = bs58::encode(pseudo_random_bytes(7, 3910)).into_string();
+        assert_eq!(data.len(), 5340);
+        data.replace_range(position..position + 1, "0");
+        let mut instructions: Vec<Value> = (0..50)
+            .map(|i| instruction_json(i, &bs58::encode(instruction_data(i)).into_string()))
+            .collect();
+        instructions[37] = instruction_json(37, &data);
+        let block: Block = serde_json::from_value(block_json(instructions)).unwrap();
+
+        let mut builder = SolanaChunkBuilder::new();
+        let err = builder.push(&block).expect_err("push must fail");
+        assert!(
+            format!("{err:#}").contains("failed to decode instruction data"),
+            "symbol at {position}: unexpected error: {err:#}"
+        );
+    }
 }
 
 /// Replay check for real blocks: prints a digest of every table built from the JSON lines in
