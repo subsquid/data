@@ -243,7 +243,8 @@ impl InstructionBuilder {
 
 /// Only the leading bytes feed the discriminator columns. A full base58 decode is quadratic in
 /// the data length, so long data is not decoded in full: `bs58_prefix` finds the leading bytes
-/// exactly, at a cost linear in the length (every symbol is still validated).
+/// exactly, in time linear in the length for all but contrived inputs. Its worst case is of the
+/// same order as a full decode. Every symbol is still validated.
 pub(super) fn decode_discriminator_bytes(row: &Instruction) -> anyhow::Result<DiscriminatorBytes> {
     const MAX_LEN: usize = DiscriminatorBytes::MAX_LEN;
     let data = row.data.as_str();
