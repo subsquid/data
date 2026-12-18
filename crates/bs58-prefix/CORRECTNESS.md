@@ -1,7 +1,10 @@
 # Correctness of `bs58-prefix`
 
 This note states what the public functions return and proves that the code
-returns it. `COMPLEXITY.md` covers the cost; nothing here depends on the cost.
+returns it. `COMPLEXITY.md` covers the cost, and no cost claim is used here.
+The one thing taken from that document is the error-growth bound of its
+Lemma 1, used in Lemma 4.2 to show that a routine never gives up and that
+building the power table cannot panic. No answer depends on it.
 
 The proof is a paper proof against the source, read line by line. It is not
 machine-checked. Its scope is the Rust source as written: it assumes integer
@@ -63,7 +66,7 @@ completions have the same decoded length exactly when $K = 1$, and then it is
 $M$.*
 
 *Proof.* A string with $z'$ leading `1`s and $D'$ further symbols decodes to
-$z' + |\mathrm{bytes}(X)|$ bytes with $X < 58^{D'} < 256^{D'}$, so to at most
+$z' + |\mathrm{bytes}(X)|$ bytes with $X < 58^{D'} \le 256^{D'}$, so to at most
 its own length; the string of $M$ symbols `1` attains $M$. That string has
 byte $z$ (counting from 0) equal to zero. The completion $p\,2\,1^{K-1}$ has
 $X = 58^{K-1} \ge 1$, so either it has fewer than $n$ bytes or its byte $z$
@@ -118,17 +121,33 @@ Lemma 2.3, with $t = n - z \ge 0$:*
 
 - *$\Lambda = z + \beta(\mathit{hi})$, so $n > \Lambda$ iff $O^*$ is
   `TooShort`;*
-- *every completion has at least $n$ bytes and the same first $n$ bytes iff
-  $O^*$ is `Determined`, and then those bytes are $0^z \Vert \mathit{top}$;*
+- *if $t \ge 1$: every completion has at least $n$ bytes and the same first
+  $n$ bytes iff $O^*$ is `Determined`, and then those bytes are
+  $0^z \Vert \mathit{top}$;*
 - *every completion has the same decoded length iff
   $\beta(\mathit{lo}) = \beta(\mathit{hi})$, and that length is
   $z + \beta(\mathit{lo})$.*
 
 *Proof.* By Lemma 2.3 the decoded lengths are $z + \beta(X)$ for
-$X \in [\mathit{lo}, \mathit{hi}]$ and the first $n$ bytes are
-$0^z \Vert$ the top $t$ bytes of $X$. Both ends of the interval occur, which
-gives the "only if" directions; Lemma 2.4 gives the "if" directions.
+$X \in [\mathit{lo}, \mathit{hi}]$, and a completion with at least $n$ bytes
+has first $n$ bytes $0^z \Vert$ the top $t$ bytes of $X$. The first and third
+bullets follow because $\beta$ is non-decreasing and both ends occur.
+
+For the second bullet, "if" is Lemma 2.4. For "only if", suppose every
+completion has at least $n$ bytes and the same first $n$. Then
+$t \le \beta(\mathit{lo}) \le \beta(\mathit{hi})$, so $O^*$ is not
+`TooShort`. The two lengths are equal: otherwise, with
+$b = \beta(\mathit{lo}) \ge 1$, the interval contains both $256^b - 1$ and
+$256^b$, whose top byte is `ff` and `01` respectively, and $t \ge 1$. With
+equal lengths, the common first $n$ bytes give
+$\tau_t(\mathit{lo}) = \tau_t(\mathit{hi})$, so $O^*$ is `Determined`.
 $\square$
+
+The restriction to $t \ge 1$ matters. At $t = 0$ every completion trivially
+agrees on zero bytes, yet $O^*$ is `Ambiguous` whenever the lengths differ
+(prefix `6` with $M = 88$: 64 or 65 bytes). `first_bytes` never asks that
+question: it answers $n \le z$ before calling `resolve`. `decoded_len` asks
+it on purpose, and uses the third bullet.
 
 ## 3. The big-integer routines
 
@@ -171,6 +190,12 @@ repeated multiplication beyond 128 bits.
 A `Pow58 { a, err, e }` is a *valid enclosure of $P$* if
 $a \cdot 2^e \le P \le (a + \mathit{err}) \cdot 2^e$ and $a \ge 1$. It is
 *exact* if $\mathit{err} = 0$ and $e = 0$, and then $a = P$.
+
+**Invariant E.** *If $\mathit{err} = 0$ then $e = 0$.* So an enclosure is
+exact as soon as its error is zero. Every enclosure the code builds satisfies
+E: the starting values 1 and 58 have $e = 0$, and each step below either
+drops no bits, leaving $e$ the sum or double of exponents that are zero, or
+drops bits and sets an error of at least 1.
 
 **Invariant W.** For a precision $w$: *if $\mathit{err} > 0$ then $a$ has
 exactly $w$ bits.*
@@ -337,24 +362,46 @@ branch.) $\square$
 ## 6. The loop
 
 **Lemma 6.1 (`resolve`).** *Let $d$ be the digits after the zero run of a
-prefix all of whose symbols are valid, and $K$ the unknown symbols. Then
-`resolve(d, K, t, tuning)` returns `Ok(O*)`.*
+prefix all of whose symbols are valid, and $K$ the unknown symbols.*
 
-*Proof.* If $d$ is empty the caller guarantees $K = 0$, and the result is
-`exact(&[], 0, t)`, which is $O^*$ by Lemma 5.1. Otherwise each iteration
-either returns `exact` on all of $d$ (Lemma 5.1), or returns the `Some` of an
-`attempt` on $d[..s]$ with $1 \le s \le m'$ and a power for
-$K + m' - s$ unknown symbols that is a valid enclosure by Lemmas 4.2 and 4.3
-(Lemma 5.2), or continues. `Digits::first` converts symbols in order and
-fails only on an invalid one, of which there is none.
+1. *For any `tuning` whose first attempt uses at least one symbol and at
+   least one bit of slack: if `resolve(d, K, t, tuning)` returns, it returns
+   `Ok(O*)`.*
+2. *For `Tuning::DEFAULT`, which is what the public functions pass, it
+   returns.*
 
-*Termination.* The precision at least doubles per iteration, and the symbols
-used double until they reach $m'$. Once $s = m'$ and the precision exceeds
-the bit length of $58^K$, the power is exact (Lemmas 4.2, 4.3; the table is
-used only up to 1024 bits) and the attempt decides (Lemma 5.3). If $58^K$ is
-too long for any `usize` precision, then $K > 2^{61}$, and at the saturated
-precision `exact_is_cheaper` holds for every total length below $2^{64}$, so
-the loop ends in `exact`. $\square$
+*Proof of 1.* If $d$ is empty the caller guarantees $K = 0$, and the result
+is `exact(&[], 0, t)`, which is $O^*$ by Lemma 5.1. Otherwise the symbol
+count starts at 1 or more and only grows, so every iteration has
+$1 \le s \le m'$, and `next_precision` returns a multiple of 64 that is at
+least 64. Each iteration either returns `exact` on all of $d$ (Lemma 5.1), or
+returns the `Some` of an `attempt` on $d[..s]$ and a power for $K + m' - s$
+unknown symbols that is a valid enclosure by Lemmas 4.2 and 4.3 (Lemma 5.2),
+or continues. `Digits::first` converts symbols in order and fails only on an
+invalid one, of which there is none.
+
+*Proof of 2.* With the default tuning the first attempt uses at least 4
+symbols and 192 bits. The symbols used double until they reach $m'$, which
+takes finitely many iterations. The precision at least doubles per iteration
+until it reaches the largest multiple of 64 a `usize` holds,
+$w_{\max} = 2^{64} - 64$, and stays there. Consider the iterations with
+$s = m'$, where the power is for exactly $K$ unknown symbols.
+
+- *If $58^K$ fits in $w_{\max}$ bits:* some such iteration has a precision
+  of at least its bit length. There the power is exact (Lemma 4.2, or 4.3 up
+  to 1024 bits) and the attempt decides (Lemma 5.3).
+- *Otherwise* $K > 2^{61}$. At precision $w_{\max}$, which the loop reaches,
+  `exact_is_cheaper` compares $w_{\max}^2 \cdot \mathrm{bits}(K)$, at least
+  $62 \cdot 2^{127}$, with $16 D^2 < 2^{132}$ for the total digit count
+  $D < 2^{64}$. It holds, so the loop ends in `exact`.
+
+No iteration is stuck before that: from 192 bits up `pow58` always returns a
+power, and a `None` from the table path or an undecided attempt only moves on
+to the next iteration. $\square$
+
+A tuning that forbids the exact computation terminates only while $58^K$
+fits a `usize` precision. Such tunings exist in the unit tests alone, on small
+inputs.
 
 Termination is meant mathematically. For a `total_len` no real string can
 have, the exact computation would need more memory than exists; the function
@@ -362,7 +409,11 @@ then aborts or runs for an unreasonable time, but does not return a wrong
 answer.
 
 **No panics.** On the paths above: indices passed to `Digits::first` are at
-most its length; `sub_one` is applied to $(Q+1)(A + \mathit{err})$ and
+most its length; the sum `digits.len() + unknown` is the total length minus
+the zero run; the index into `TABLES` is $w/64 - 1$ for a multiple $w$ of 64
+between 64 and 1024, hence 0 to 15; the exponent $e$ is at most the bit
+length of $58^K$, below $6 \cdot 2^{64}$, so doubling it in `u128` does not
+overflow; `sub_one` is applied to $(Q+1)(A + \mathit{err})$ and
 $(Q+1) A$, both at least 2; `top_32_bits` is applied to numbers of at least
 64 bits (`square`, by W) or more than 32 (`upper_bound`); the values cast to
 `usize` are a byte length equal to $\beta$ of an actual completion, which is

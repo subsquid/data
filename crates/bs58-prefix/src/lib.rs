@@ -353,8 +353,7 @@ fn resolve(
     let mut precision = 0usize;
     loop {
         let used = symbols.min(digits.len());
-        // Doubles every attempt, also once `used` has stopped growing.
-        precision = precision_bits(used, slack).max(precision.saturating_mul(2));
+        precision = next_precision(precision, used, slack);
         let unknown_after_used = unknown + (digits.len() - used);
         if tuning.allow_exact && exact_is_cheaper(precision, unknown_after_used, total_digits) {
             trace.exact = true;
@@ -380,10 +379,22 @@ fn resolve(
     }
 }
 
+/// The largest precision: every precision is a whole number of limbs.
+const MAX_PRECISION: usize = usize::MAX / 64 * 64;
+const _: () = assert!(MAX_PRECISION % 64 == 0 && usize::MAX - MAX_PRECISION < 64);
+
+/// The precision of the attempt after one at `previous` bits (0 before the
+/// first): at least double, also once `symbols` has stopped growing.
+fn next_precision(previous: usize, symbols: usize, slack: usize) -> usize {
+    precision_bits(symbols, slack)
+        .max(previous.saturating_mul(2))
+        .min(MAX_PRECISION)
+}
+
 /// `6 * symbols + slack`, rounded up to whole limbs.
 fn precision_bits(symbols: usize, slack: usize) -> usize {
     let bits = (6 * symbols as u128 + slack as u128).div_ceil(64) * 64;
-    usize::try_from(bits).unwrap_or(usize::MAX / 64 * 64)
+    usize::try_from(bits).unwrap_or(MAX_PRECISION)
 }
 
 /// An attempt costs about `2 log2(K) (w / 64)^2` limb operations, the exact
@@ -1007,6 +1018,36 @@ mod tests {
             out.mul_add(2, 0);
         }
         out
+    }
+
+    /// Precisions are whole limbs, at least double from one attempt to the
+    /// next, and stop at the largest whole number of limbs.
+    #[test]
+    fn precision_schedule() {
+        assert_eq!(next_precision(0, 1, 128), 192);
+        assert_eq!(next_precision(0, 1, 58), 64);
+        assert_eq!(next_precision(0, 91, 128), 704);
+        assert_eq!(next_precision(704, 182, 256), 1408);
+        // Symbols capped: the precision still doubles.
+        assert_eq!(next_precision(704, 91, 256), 1408);
+        assert_eq!(next_precision(1408, 91, 512), 2816);
+        // More symbols than the doubling accounts for.
+        assert_eq!(next_precision(192, 1000, 256), 6272);
+
+        let mut precision = 0;
+        let mut slack = 128usize;
+        let mut seen_max = false;
+        for _ in 0..80 {
+            let next = next_precision(precision, 5, slack);
+            assert_eq!(next % 64, 0);
+            assert!(next >= precision.saturating_mul(2).min(MAX_PRECISION));
+            seen_max |= next == MAX_PRECISION;
+            precision = next;
+            slack = slack.saturating_mul(2);
+        }
+        assert!(seen_max);
+        assert_eq!(next_precision(MAX_PRECISION, 5, usize::MAX), MAX_PRECISION);
+        assert_eq!(next_precision(0, usize::MAX, usize::MAX), MAX_PRECISION);
     }
 
     #[test]
