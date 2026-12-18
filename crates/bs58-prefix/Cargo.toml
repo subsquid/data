@@ -1,0 +1,14 @@
+[package]
+name = "bs58-prefix"
+version = "0.1.0"
+edition = "2021"
+description = "Extract the first bytes of a base58-encoded string from a prefix of its symbols"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[dev-dependencies]
+bs58 = "0.5.1"
+
+[lints]
+workspace = true

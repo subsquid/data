@@ -1038,6 +1038,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bs58-prefix"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
