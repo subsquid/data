@@ -36,6 +36,8 @@
 //! with a few symbols to spare (the whole string included) the expected cost
 //! is `O(m + n^2 log M)` word operations for a prefix of `m` symbols; the
 //! worst case is `O(m + M^2)`. `COMPLEXITY.md` states and proves the bound.
+//! That worst case is set by the stated total length `M`, not by the prefix
+//! supplied, so `M` should be a length the caller trusts.
 //!
 //! The `m` term is the cost of [`first_bytes`] validating every symbol it is
 //! given.
@@ -114,6 +116,11 @@ impl std::error::Error for Error {}
 ///
 /// Every symbol of `prefix` is validated. See [`first_bytes_lazy`] to skip
 /// the symbols that do not affect the answer.
+///
+/// `total_len` must be the real length of the string. The worst-case cost is
+/// quadratic in `total_len`, not in the length of `prefix`, and the memory
+/// used is linear in it, so bound a length that comes from an untrusted
+/// source before passing it here.
 pub fn first_bytes(prefix: &str, total_len: usize, n: usize) -> Result<Option<Vec<u8>>, Error> {
     validate(prefix.as_bytes(), total_len)?;
     first_bytes_lazy(prefix, total_len, n)
