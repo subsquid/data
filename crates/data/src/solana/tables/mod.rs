@@ -11,7 +11,6 @@ pub use balance::*;
 pub use block::*;
 pub use instruction::*;
 pub use log_message::*;
-use rayon::prelude::*;
 pub use reward::*;
 use sqd_data_core::chunk_builder;
 pub use token_balance::*;
@@ -41,16 +40,8 @@ impl sqd_data_core::BlockChunkBuilder for SolanaChunkBuilder {
             self.transactions.push(block, row)?
         }
 
-        // Small work units: a few long instructions carry most of the decode cost.
-        let decoded: Vec<_> = block
-            .instructions
-            .par_iter()
-            .with_min_len(8)
-            .map(decode_discriminator_bytes)
-            .collect();
-
-        for (row, data) in block.instructions.iter().zip(decoded) {
-            self.instructions.push_decoded(block, row, data)?
+        for row in block.instructions.iter() {
+            self.instructions.push(block, row)?
         }
 
         for row in block.logs.iter() {
