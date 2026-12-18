@@ -75,6 +75,7 @@ const DIGIT: [u8; 256] = {
 
 /// Why a query could not be answered at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The input contains a byte outside the base58 alphabet.
     InvalidSymbol { index: usize, byte: u8 },
@@ -120,8 +121,10 @@ pub fn first_bytes(prefix: &str, total_len: usize, n: usize) -> Result<Option<Ve
 
 /// [`first_bytes`], but looking only at the symbols it needs.
 ///
-/// Typically that is about `1.37 * n + 4` symbols, so the cost does not grow
-/// with the length of `prefix`. Symbols that are not looked at are not
+/// For a long string that is typically about `1.37 * n + 4` symbols, so the
+/// cost does not grow with the length of `prefix`. A string of up to a few
+/// hundred symbols is cheaper to settle with exact arithmetic, which reads
+/// every symbol given. Symbols that are not looked at are not
 /// validated: if one of them is not a base58 symbol, the result is the one a
 /// valid string with the same leading symbols would give, where
 /// [`first_bytes`] would return [`Error::InvalidSymbol`].
@@ -146,7 +149,7 @@ pub fn first_bytes_lazy(prefix: &str, total_len: usize, n: usize) -> Result<Opti
         };
     }
     let mut digits = Digits::after_zero_run(raw, zeros);
-    match resolve(&mut digits, unknown, n - zeros, Tuning::DEFAULT)?.0 {
+    match resolve(&mut digits, unknown, n - zeros, Tuning::DEFAULT, &mut Trace::default())? {
         Outcome::Determined { top, .. } => {
             let mut out = vec![0; zeros];
             out.extend_from_slice(&top);
@@ -173,7 +176,7 @@ pub fn decoded_len(prefix: &str, total_len: usize) -> Result<Option<usize>, Erro
         return Ok((unknown == 1).then_some(total_len));
     }
     let mut digits = Digits::after_zero_run(raw, zeros);
-    match resolve(&mut digits, unknown, 0, Tuning::DEFAULT)?.0 {
+    match resolve(&mut digits, unknown, 0, Tuning::DEFAULT, &mut Trace::default())? {
         Outcome::Determined { len, .. } => Ok(Some(zeros + len)),
         Outcome::Ambiguous => Ok(None),
         Outcome::TooShort { .. } => unreachable!("zero bytes are always available")
@@ -320,12 +323,18 @@ struct Trace {
     exact: bool
 }
 
-fn resolve(digits: &mut Digits<'_>, unknown: usize, take: usize, tuning: Tuning) -> Result<(Outcome, Trace), Error> {
-    let mut trace = Trace::default();
+/// `trace` records what was done, also when the result is an error.
+fn resolve(
+    digits: &mut Digits<'_>,
+    unknown: usize,
+    take: usize,
+    tuning: Tuning,
+    trace: &mut Trace
+) -> Result<Outcome, Error> {
     if digits.len() == 0 {
         // Only reachable with `unknown == 0`: the integer is zero.
         trace.exact = true;
-        return Ok((exact(&[], unknown, take), trace));
+        return Ok(exact(&[], unknown, take));
     }
     let total_digits = digits.len() + unknown;
     let mut symbols = tuning.first_symbols.unwrap_or_else(|| {
@@ -341,8 +350,11 @@ fn resolve(digits: &mut Digits<'_>, unknown: usize, take: usize, tuning: Tuning)
         let unknown_after_used = unknown + (digits.len() - used);
         if tuning.allow_exact && exact_is_cheaper(precision, unknown_after_used, total_digits) {
             trace.exact = true;
-            return Ok((exact(digits.first(digits.len())?, unknown, take), trace));
+            return Ok(exact(digits.first(digits.len())?, unknown, take));
         }
+        // Before any arithmetic: an invalid symbol is the answer, not a reason
+        // to try again with more precision.
+        digits.first(used)?;
         trace.attempts += 1;
         let covers_prefix = used == digits.len();
         let power = if tuning.use_table && precision <= TABLE_BITS - TABLE_MARGIN {
@@ -350,8 +362,10 @@ fn resolve(digits: &mut Digits<'_>, unknown: usize, take: usize, tuning: Tuning)
         } else {
             pow58(unknown_after_used, precision)
         };
-        if let Some(outcome) = power.and_then(|power| attempt(digits.first(used).ok()?, power, take, covers_prefix)) {
-            return Ok((outcome, trace));
+        if let Some(power) = power {
+            if let Some(outcome) = attempt(digits.first(used)?, power, take, covers_prefix) {
+                return Ok(outcome);
+            }
         }
         symbols = symbols.saturating_mul(2);
         slack = slack.saturating_mul(2);
@@ -835,7 +849,70 @@ mod tests {
     fn resolve(digits: &[u8], unknown: usize, take: usize, tuning: Tuning) -> (Outcome, Trace) {
         let symbols: Vec<u8> = digits.iter().map(|&d| ALPHABET[d as usize]).collect();
         let mut digits = Digits::after_zero_run(&symbols, 0);
-        super::resolve(&mut digits, unknown, take, tuning).unwrap()
+        let mut trace = Trace::default();
+        let outcome = super::resolve(&mut digits, unknown, take, tuning, &mut trace).unwrap();
+        (outcome, trace)
+    }
+
+    /// An invalid symbol among those an attempt needs is reported before any
+    /// arithmetic, not after escalating to the exact computation.
+    #[test]
+    fn invalid_symbol_is_reported_without_arithmetic() {
+        let mut rng = Rng(2718);
+        let digits = rng.digits(5600);
+        for at in [0usize, 10, 20] {
+            for tuning in [Tuning::DEFAULT, NO_EXACT, SQUARING] {
+                let mut symbols: Vec<u8> = digits.iter().map(|&d| ALPHABET[d as usize]).collect();
+                symbols[at] = b'0';
+                let mut digits = Digits::after_zero_run(&symbols, 0);
+                let mut trace = Trace::default();
+                let result = super::resolve(&mut digits, 0, 16, tuning, &mut trace);
+                assert_eq!(result, Err(Error::InvalidSymbol { index: at, byte: b'0' }));
+                assert_eq!(
+                    trace,
+                    Trace {
+                        attempts: 0,
+                        exact: false
+                    },
+                    "at {at} {tuning:?}"
+                );
+            }
+        }
+        // A symbol the first attempt does not need is not looked at.
+        let mut symbols: Vec<u8> = digits.iter().map(|&d| ALPHABET[d as usize]).collect();
+        symbols[200] = b'0';
+        let mut lazy = Digits::after_zero_run(&symbols, 0);
+        let mut trace = Trace::default();
+        let result = super::resolve(&mut lazy, 0, 16, Tuning::DEFAULT, &mut trace);
+        assert!(matches!(result, Ok(Outcome::Determined { .. })));
+        assert_eq!(
+            trace,
+            Trace {
+                attempts: 1,
+                exact: false
+            }
+        );
+    }
+
+    /// When escalation does reach an invalid symbol, it stops there.
+    #[test]
+    fn invalid_symbol_stops_an_escalation() {
+        let mut bytes = vec![0xffu8; 3000];
+        bytes[0] = 1;
+        let mut symbols: Vec<u8> = digits_of(&bytes).iter().map(|&d| ALPHABET[d as usize]).collect();
+        symbols[30] = b'l';
+        let mut digits = Digits::after_zero_run(&symbols, 0);
+        let mut trace = Trace::default();
+        let result = super::resolve(&mut digits, 0, 1, Tuning::DEFAULT, &mut trace);
+        assert_eq!(result, Err(Error::InvalidSymbol { index: 30, byte: b'l' }));
+        // The first attempt reads 5 symbols, the fourth would read 40.
+        assert_eq!(
+            trace,
+            Trace {
+                attempts: 3,
+                exact: false
+            }
+        );
     }
 
     /// Truncated arithmetic only, starting as coarse as it gets.

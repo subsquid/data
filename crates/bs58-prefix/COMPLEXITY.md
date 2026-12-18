@@ -282,17 +282,16 @@ call (one core of a desktop machine):
 
 | $M$ | $n$ | whole string | first $2n$ symbols |
 |---|---|---|---|
-| $10^3$ | 32 | 4.4 | 2.0 |
-| $10^5$ | 32 | 102 | 3.6 |
-| $10^7$ | 32 | 9957 | 5.1 |
-| $10^7$ | 256 | 9578 | 44 |
-| $10^7$ | 1024 | 10149 | 453 |
-| $10^7$ | 4096 | 15673 | 5920 |
+| $10^3$ | 32 | 2.7 | 2.0 |
+| $10^5$ | 32 | 71 | 2.3 |
+| $10^7$ | 32 | 6700 | 3.0 |
+| $10^7$ | 256 | 6700 | 46 |
+| $10^7$ | 1024 | 7200 | 500 |
+| $10^7$ | 4096 | 13000 | 6400 |
 
-With the whole string the time is the linear validation pass (about 1 ns per
-symbol). With a short prefix it grows with $\log M$ and, for large $n$,
-quadratically in $n$. These figures predate the power table and
-`first_bytes_lazy`.
+With the whole string the time is the linear validation pass of `first_bytes`
+(under 1 ns per symbol). With a short prefix it grows slowly with $M$ and, for
+large $n$, quadratically in $n$.
 
 At instruction-data sizes (`cargo run --release --example realistic`,
 5600 symbols, microseconds per call):

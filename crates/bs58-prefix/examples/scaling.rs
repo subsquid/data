@@ -18,6 +18,8 @@ fn random_string(len: usize, seed: u64) -> String {
 
 fn time(s: &str, prefix: usize, n: usize) -> f64 {
     let reps = 20;
+    // Not timed: the first call at a precision builds its power table.
+    bs58_prefix::first_bytes(&s[..prefix], s.len(), n).unwrap();
     let start = Instant::now();
     for _ in 0..reps {
         let got = bs58_prefix::first_bytes(&s[..prefix], s.len(), n).unwrap();
