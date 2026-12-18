@@ -38,6 +38,7 @@
 //! worst case is `O(m + M^2)`. `COMPLEXITY.md` states and proves the bound.
 //! That worst case is set by the stated total length `M`, not by the prefix
 //! supplied, so `M` should be a length the caller trusts.
+//! `CORRECTNESS.md` proves that the answers are the ones documented here.
 //!
 //! The `m` term is the cost of [`first_bytes`] validating every symbol it is
 //! given.

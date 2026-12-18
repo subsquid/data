@@ -73,7 +73,8 @@ Before an attempt, if $w_j^2 \cdot \lceil \log_2 (K+1) \rceil \ge 16 D^2$, the
 algorithm instead computes $\mathit{lo}$ and $\mathit{hi}$ exactly and stops.
 
 Correctness does not depend on the schedule: an attempt only answers when its
-answer is forced, and the exact computation always answers.
+answer is forced, and the exact computation always answers. `CORRECTNESS.md`
+proves that.
 
 ## Lemma 1 (enclosure of $58^K$)
 
