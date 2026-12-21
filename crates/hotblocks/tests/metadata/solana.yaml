@@ -54,8 +54,8 @@ tables:
       fields: [
         transaction_index, version, account_keys, address_table_lookups,
         num_readonly_signed_accounts, num_readonly_unsigned_accounts, num_required_signatures,
-        recent_blockhash, signatures, err, fee, compute_units_consumed, loaded_addresses,
-        fee_payer, has_dropped_log_messages, transaction_config
+        recent_blockhash, signatures, err, fee, compute_units_consumed, cost_units,
+        loaded_addresses, fee_payer, has_dropped_log_messages, transaction_config
       ]
     item_order_keys: [ transaction_index ]
     sort_key: [ fee_payer, block_number, transaction_index ]
@@ -93,6 +93,7 @@ tables:
         encoding: decimal_string
       cost_units:
         type: uint64
+        encoding: decimal_string
       fee:
         type: uint64
         encoding: decimal_string

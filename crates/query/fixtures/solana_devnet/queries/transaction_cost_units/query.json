@@ -1,0 +1,18 @@
+{
+  "type": "solana",
+  "fromBlock": 492480500,
+  "toBlock": 492480500,
+  "fields": {
+    "block": {
+      "number": true
+    },
+    "transaction": {
+      "transactionIndex": true,
+      "computeUnitsConsumed": true,
+      "costUnits": true
+    }
+  },
+  "transactions": [
+    {}
+  ]
+}
