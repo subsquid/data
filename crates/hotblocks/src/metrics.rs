@@ -1,4 +1,8 @@
-use std::{fmt::Write, sync::LazyLock, time::Duration};
+use std::{
+    fmt::Write,
+    sync::{LazyLock, atomic::AtomicU64},
+    time::Duration
+};
 
 use anyhow::bail;
 use prometheus_client::{
@@ -209,6 +213,52 @@ pub(crate) fn report_flush_floor(dataset_id: DatasetId, floor: Option<BlockNumbe
     INGEST_FLUSH_FLOOR
         .get_or_create(&dataset_label!(dataset_id))
         .set(floor.map_or(-1, |block| i64::try_from(block).unwrap_or(i64::MAX)));
+}
+
+type SecondsCounter = Counter<f64, AtomicU64>;
+
+static INGEST_BUSY: LazyLock<Family<DatasetLabel, SecondsCounter>> = LazyLock::new(Default::default);
+static INGEST_WRITE_WAIT: LazyLock<Family<DatasetLabel, SecondsCounter>> = LazyLock::new(Default::default);
+
+/// Where a dataset's ingest task spends its wall-clock time. The task is one serial pipeline
+/// (parse a block, push it into the chunk builder, finish a chunk, hand it to the write side), so
+/// `rate(hotblocks_ingest_busy_seconds_total[..])` is the fraction of time it is working: near 1
+/// it is saturated, whatever the process's total CPU says. The rest is waiting -- on the source, or on
+/// the write side (`hotblocks_ingest_write_wait_seconds_total`).
+///
+/// The handles are looked up once per ingest task, not once per block.
+#[derive(Clone)]
+pub(crate) struct IngestTimeCounters {
+    busy: SecondsCounter,
+    write_wait: SecondsCounter
+}
+
+impl IngestTimeCounters {
+    pub(crate) fn new(dataset_id: DatasetId) -> Self {
+        let label = dataset_label!(dataset_id);
+        Self {
+            busy: INGEST_BUSY.get_or_create(&label).clone(),
+            write_wait: INGEST_WRITE_WAIT.get_or_create(&label).clone()
+        }
+    }
+
+    pub(crate) fn add_busy(&self, duration: Duration) {
+        self.busy.inc_by(duration.as_secs_f64());
+    }
+
+    pub(crate) fn add_write_wait(&self, duration: Duration) {
+        self.write_wait.inc_by(duration.as_secs_f64());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_seconds(&self) -> f64 {
+        self.busy.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_wait_seconds(&self) -> f64 {
+        self.write_wait.get()
+    }
 }
 
 #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq)]
@@ -838,6 +888,21 @@ pub fn build_metrics_registry() -> Registry {
         INGEST_WITHHELD_FLUSHES.clone()
     );
     registry.register(
+        "ingest_busy_seconds",
+        "Wall-clock time the dataset's ingest task spent working: parsing source blocks, \
+         building chunks from them (row encoding and spills to disk included) and finishing \
+         them. Not CPU time, and not time waiting on the source or the write side. The task is \
+         serial, so its rate is the busy fraction; near 1 ingest cannot keep up with a faster \
+         chain",
+        INGEST_BUSY.clone()
+    );
+    registry.register(
+        "ingest_write_wait_seconds",
+        "Wall-clock time the dataset's ingest task spent blocked on the write side: handing \
+         over a finished chunk or finalized head, or waiting for a fork's rollback point",
+        INGEST_WRITE_WAIT.clone()
+    );
+    registry.register(
         "ingest_flush_floor",
         "Block a fork replay must still reach before it may emit a chunk; -1 when none is \
          pending. Non-negative for long means the replay is not getting there -- a source stopped \
@@ -1019,6 +1084,38 @@ mod tests {
         let mut output = String::new();
         prometheus_client::encoding::text::encode(&mut output, &build_metrics_registry()).unwrap();
         assert!(floor_line(&output).ends_with(" -1"), "{}", floor_line(&output));
+    }
+
+    #[test]
+    fn ingest_time_counters_are_exposed_per_dataset_in_seconds() {
+        let counters = IngestTimeCounters::new(DatasetId::from_str("ingest-time-test"));
+        counters.add_busy(Duration::from_millis(1500));
+        counters.add_busy(Duration::from_millis(250));
+        counters.add_write_wait(Duration::from_millis(500));
+
+        let mut output = String::new();
+        prometheus_client::encoding::text::encode(&mut output, &build_metrics_registry()).unwrap();
+        let line = |metric: &str| -> String {
+            output
+                .lines()
+                .find(|line| line.starts_with(metric) && line.contains("dataset=\"ingest-time-test\""))
+                .unwrap_or_else(|| panic!("no {metric} series:\n{output}"))
+                .to_string()
+        };
+        assert!(
+            line("hotblocks_ingest_busy_seconds_total{").ends_with(" 1.75"),
+            "{}",
+            line("hotblocks_ingest_busy_seconds_total{")
+        );
+        assert!(
+            line("hotblocks_ingest_write_wait_seconds_total{").ends_with(" 0.5"),
+            "{}",
+            line("hotblocks_ingest_write_wait_seconds_total{")
+        );
+        assert!(
+            output.contains("# TYPE hotblocks_ingest_busy_seconds counter"),
+            "{output}"
+        );
     }
 
     #[test]
