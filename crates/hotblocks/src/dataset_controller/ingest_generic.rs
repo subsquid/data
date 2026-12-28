@@ -415,6 +415,100 @@ mod tests {
         }
     }
 
+    /// Replays `events`, then stays pending forever: an idle source.
+    struct ScriptedSource {
+        events: std::collections::VecDeque<DataEvent<Block>>,
+        next_block: BlockNumber
+    }
+
+    impl Stream for ScriptedSource {
+        type Item = DataEvent<Block>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.events.pop_front() {
+                Some(event) => Poll::Ready(Some(event)),
+                None => Poll::Pending
+            }
+        }
+    }
+
+    impl DataSource for ScriptedSource {
+        type Block = Block;
+
+        fn set_position(&mut self, next_block: BlockNumber, _parent_block_hash: Option<&str>) {
+            self.next_block = next_block;
+        }
+
+        fn get_next_block(&self) -> BlockNumber {
+            self.next_block
+        }
+
+        fn get_parent_block_hash(&self) -> Option<&str> {
+            None
+        }
+    }
+
+    fn chained_fills_block(number: BlockNumber) -> Block {
+        serde_json::from_value(serde_json::json!({
+            "header": {
+                "number": number,
+                "hash": format!("0x{number:x}"),
+                "parentHash": format!("0x{:x}", number - 1),
+                "timestamp": 1_760_000_000_000i64 + number as i64
+            },
+            "fills": []
+        }))
+        .unwrap()
+    }
+
+    fn block_event(number: BlockNumber) -> DataEvent<Block> {
+        DataEvent::Block {
+            block: chained_fills_block(number),
+            is_final: false
+        }
+    }
+
+    async fn expect_chunk(receiver: &mut tokio::sync::mpsc::Receiver<IngestMessage>) -> (BlockNumber, BlockNumber) {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("ingest must emit a chunk")
+            .expect("ingest must still be running");
+        let IngestMessage::NewChunk(chunk) = msg else {
+            panic!("expected a new chunk")
+        };
+        (chunk.first_block, chunk.last_block)
+    }
+
+    /// `MaybeOnHead` closes the buffered blocks into one chunk; the next chunk starts after it.
+    #[tokio::test]
+    async fn run_emits_a_chunk_per_head_signal() {
+        let (message_sender, mut message_receiver) = tokio::sync::mpsc::channel(1);
+        let source = ScriptedSource {
+            events: [
+                block_event(100),
+                block_event(101),
+                block_event(102),
+                DataEvent::MaybeOnHead,
+                block_event(103),
+                DataEvent::MaybeOnHead
+            ]
+            .into(),
+            next_block: 100
+        };
+        let ingest = IngestGeneric::new(
+            DatasetId::from_str("run-emits-chunks"),
+            source,
+            HyperliquidFillsChunkBuilder::new(),
+            message_sender,
+            DEFAULT_SPILL_BOUND_BYTES
+        );
+        let task = tokio::spawn(ingest.run());
+
+        assert_eq!(expect_chunk(&mut message_receiver).await, (100, 102));
+        assert_eq!(expect_chunk(&mut message_receiver).await, (103, 103));
+        task.abort();
+    }
+
     fn fills_block() -> Block {
         serde_json::from_value(serde_json::json!({
             "header": {
