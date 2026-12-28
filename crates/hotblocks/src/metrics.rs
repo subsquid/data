@@ -1,9 +1,18 @@
-use std::{fmt::Write, sync::LazyLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering}
+    },
+    time::{Duration, Instant}
+};
 
 use anyhow::bail;
+use parking_lot::Mutex;
 use prometheus_client::{
     collector::Collector,
-    encoding::{DescriptorEncoder, EncodeLabelSet, EncodeLabelValue, LabelValueEncoder},
+    encoding::{DescriptorEncoder, EncodeLabelSet, EncodeLabelValue, LabelValueEncoder, NoLabelSet},
     metrics::{
         MetricType,
         counter::Counter,
@@ -209,6 +218,188 @@ pub(crate) fn report_flush_floor(dataset_id: DatasetId, floor: Option<BlockNumbe
     INGEST_FLUSH_FLOOR
         .get_or_create(&dataset_label!(dataset_id))
         .set(floor.map_or(-1, |block| i64::try_from(block).unwrap_or(i64::MAX)));
+}
+
+/// What a dataset's ingest task is doing at a given moment.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum IngestPhase {
+    /// Awaiting the source; not counted.
+    Waiting,
+    /// Polling the source (which decompresses, splits and parses its responses there) or
+    /// handling the event it yielded.
+    Busy,
+    /// Blocked on the write side.
+    WriteWait
+}
+
+/// Per-dataset time totals. They outlive the ingest task, so a restart does not reset them.
+struct IngestTime {
+    /// The clock that may move this dataset's phase; a superseded task's clock may not.
+    owner: u64,
+    phase: IngestPhase,
+    since: Instant,
+    busy: f64,
+    write_wait: f64
+}
+
+impl IngestTime {
+    fn enter(&mut self, phase: IngestPhase, now: Instant) -> IngestPhase {
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f64();
+        match self.phase {
+            IngestPhase::Waiting => {}
+            IngestPhase::Busy => self.busy += elapsed,
+            IngestPhase::WriteWait => self.write_wait += elapsed
+        }
+        self.since = now;
+        std::mem::replace(&mut self.phase, phase)
+    }
+
+    /// Busy and write-wait seconds as of `now`, the phase in progress included: a long event or
+    /// wait accrues at every scrape instead of landing in one jump when it ends.
+    fn totals(&self, now: Instant) -> (f64, f64) {
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f64();
+        match self.phase {
+            IngestPhase::Waiting => (self.busy, self.write_wait),
+            IngestPhase::Busy => (self.busy + elapsed, self.write_wait),
+            IngestPhase::WriteWait => (self.busy, self.write_wait + elapsed)
+        }
+    }
+}
+
+static INGEST_TIME: LazyLock<Mutex<BTreeMap<DatasetId, Arc<Mutex<IngestTime>>>>> = LazyLock::new(Default::default);
+static INGEST_CLOCK_OWNERS: AtomicU64 = AtomicU64::new(0);
+
+/// Where a dataset's ingest task spends its wall-clock time. The task is one serial pipeline
+/// (poll the source, push the block into the chunk builder, finish a chunk, hand it to the write
+/// side), so `rate(hotblocks_ingest_busy_seconds_total[..])` is the fraction of time it is
+/// working: near 1 it is saturated, whatever the process's total CPU says. The rest is waiting --
+/// on the source, or on the write side (`hotblocks_ingest_write_wait_seconds_total`).
+///
+/// A new clock for a dataset takes over from the previous one, whose later moves are ignored: an
+/// aborted task may be dropped after its replacement has started.
+pub(crate) struct IngestClock {
+    owner: u64,
+    time: Arc<Mutex<IngestTime>>
+}
+
+impl IngestClock {
+    pub(crate) fn new(dataset_id: DatasetId) -> Self {
+        let owner = INGEST_CLOCK_OWNERS.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let time = INGEST_TIME
+            .lock()
+            .entry(dataset_id)
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(IngestTime {
+                    owner,
+                    phase: IngestPhase::Waiting,
+                    since: now,
+                    busy: 0.0,
+                    write_wait: 0.0
+                }))
+            })
+            .clone();
+        {
+            let mut time = time.lock();
+            time.enter(IngestPhase::Waiting, now);
+            time.owner = owner;
+        }
+        Self { owner, time }
+    }
+
+    /// Switches to `phase`, crediting the time since the last switch to the phase being left,
+    /// which is returned.
+    pub(crate) fn enter(&self, phase: IngestPhase) -> IngestPhase {
+        let mut time = self.time.lock();
+        if time.owner != self.owner {
+            return phase;
+        }
+        time.enter(phase, Instant::now())
+    }
+}
+
+impl Drop for IngestClock {
+    fn drop(&mut self) {
+        self.enter(IngestPhase::Waiting);
+    }
+}
+
+/// Reads a dataset's ingest time totals the way a scrape does.
+#[cfg(test)]
+pub(crate) struct IngestTimeProbe(pub DatasetId);
+
+#[cfg(test)]
+impl IngestTimeProbe {
+    fn totals(&self) -> (f64, f64) {
+        INGEST_TIME
+            .lock()
+            .get(&self.0)
+            .map_or((0.0, 0.0), |time| time.lock().totals(Instant::now()))
+    }
+
+    pub(crate) fn busy_seconds(&self) -> f64 {
+        self.totals().0
+    }
+
+    pub(crate) fn write_wait_seconds(&self) -> f64 {
+        self.totals().1
+    }
+}
+
+const INGEST_BUSY_HELP: &str = "Wall-clock time the dataset's ingest task spent working: polling its sources \
+     (response decompression, line splitting and block parsing happen there, including blocks \
+     of other sources that are then discarded) and handling what they yield (pushing blocks into \
+     the chunk builder, spills to disk, finishing chunks, fork resets). Not CPU time, and not \
+     time waiting on the source or the write side. The task is serial, so its rate is the busy \
+     fraction; near 1 ingest cannot keep up with a faster chain. Work in progress is included \
+     at every scrape. Time between a wake-up and the task actually being polled counts as \
+     waiting, so with starved runtime workers ingest can lag at a low busy fraction";
+const INGEST_WRITE_WAIT_HELP: &str = "Wall-clock time the dataset's ingest task spent blocked on the write side: \
+     handing over a finished chunk or finalized head, or waiting for a fork's rollback point. A \
+     wait in progress is included at every scrape, and so is any delay before the runtime polls \
+     the task again once the write side is ready";
+
+struct IngestTimeCollector;
+
+impl std::fmt::Debug for IngestTimeCollector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IngestTimeCollector")
+    }
+}
+
+impl Collector for IngestTimeCollector {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let now = Instant::now();
+        let totals: Vec<(DatasetId, (f64, f64))> = INGEST_TIME
+            .lock()
+            .iter()
+            .map(|(dataset_id, time)| (*dataset_id, time.lock().totals(now)))
+            .collect();
+
+        let mut busy = encoder.encode_descriptor(
+            "hotblocks_ingest_busy_seconds",
+            INGEST_BUSY_HELP,
+            None,
+            MetricType::Counter
+        )?;
+        for (dataset_id, (seconds, _)) in &totals {
+            busy.encode_family(&dataset_label!(*dataset_id))?
+                .encode_counter::<NoLabelSet, f64, u64>(seconds, None)?;
+        }
+
+        let mut write_wait = encoder.encode_descriptor(
+            "hotblocks_ingest_write_wait_seconds",
+            INGEST_WRITE_WAIT_HELP,
+            None,
+            MetricType::Counter
+        )?;
+        for (dataset_id, (_, seconds)) in &totals {
+            write_wait
+                .encode_family(&dataset_label!(*dataset_id))?
+                .encode_counter::<NoLabelSet, f64, u64>(seconds, None)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq)]
@@ -844,6 +1035,7 @@ pub fn build_metrics_registry() -> Registry {
          below the floor is otherwise only visible as a stale last-block timestamp",
         INGEST_FLUSH_FLOOR.clone()
     );
+    top_registry.register_collector(Box::new(IngestTimeCollector));
 
     top_registry
 }
@@ -1019,6 +1211,91 @@ mod tests {
         let mut output = String::new();
         prometheus_client::encoding::text::encode(&mut output, &build_metrics_registry()).unwrap();
         assert!(floor_line(&output).ends_with(" -1"), "{}", floor_line(&output));
+    }
+
+    #[test]
+    fn ingest_time_credits_each_phase_and_includes_the_one_in_progress() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut time = IngestTime {
+            owner: 0,
+            phase: IngestPhase::Waiting,
+            since: t0,
+            busy: 0.0,
+            write_wait: 0.0
+        };
+
+        assert_eq!(time.enter(IngestPhase::Busy, at(1000)), IngestPhase::Waiting);
+        assert_eq!(time.totals(at(2500)), (1.5, 0.0), "a busy phase in progress accrues");
+        assert_eq!(time.enter(IngestPhase::WriteWait, at(2750)), IngestPhase::Busy);
+        assert_eq!(time.totals(at(3250)), (1.75, 0.5), "a write wait in progress accrues");
+        assert_eq!(time.enter(IngestPhase::Waiting, at(3500)), IngestPhase::WriteWait);
+        assert_eq!(
+            time.totals(at(9000)),
+            (1.75, 0.75),
+            "waiting on the source is not counted"
+        );
+    }
+
+    #[test]
+    fn a_superseded_ingest_clock_no_longer_moves_the_phase() {
+        let dataset_id = DatasetId::from_str("ingest-clock-owner-test");
+        let old = IngestClock::new(dataset_id);
+        old.enter(IngestPhase::Busy);
+        let new = IngestClock::new(dataset_id);
+        new.enter(IngestPhase::WriteWait);
+        // The aborted task's clock is dropped after its replacement started.
+        drop(old);
+        assert_eq!(
+            new.time.lock().phase,
+            IngestPhase::WriteWait,
+            "the old clock reset its replacement's phase"
+        );
+    }
+
+    #[test]
+    fn ingest_time_is_exposed_per_dataset_in_seconds_while_in_progress() {
+        let dataset_id = DatasetId::from_str("ingest-time-test");
+        let clock = IngestClock::new(dataset_id);
+        clock.enter(IngestPhase::Busy);
+        thread::sleep(Duration::from_millis(20));
+
+        let scrape = || {
+            let mut output = String::new();
+            prometheus_client::encoding::text::encode(&mut output, &build_metrics_registry()).unwrap();
+            output
+        };
+        let value = |output: &str, metric: &str| -> f64 {
+            output
+                .lines()
+                .find(|line| line.starts_with(metric) && line.contains("dataset=\"ingest-time-test\""))
+                .unwrap_or_else(|| panic!("no {metric} series:\n{output}"))
+                .rsplit_once(' ')
+                .unwrap()
+                .1
+                .parse()
+                .unwrap()
+        };
+
+        let first = scrape();
+        assert!(
+            first.contains("# TYPE hotblocks_ingest_busy_seconds counter"),
+            "{first}"
+        );
+        assert!(
+            first.contains("# TYPE hotblocks_ingest_write_wait_seconds counter"),
+            "{first}"
+        );
+        let busy = value(&first, "hotblocks_ingest_busy_seconds_total{");
+        assert!(busy >= 0.02, "the busy phase in progress is not exposed: {busy}");
+        assert_eq!(value(&first, "hotblocks_ingest_write_wait_seconds_total{"), 0.0);
+
+        thread::sleep(Duration::from_millis(20));
+        let later = value(&scrape(), "hotblocks_ingest_busy_seconds_total{");
+        assert!(
+            later >= busy + 0.02,
+            "busy did not advance between scrapes: {busy} -> {later}"
+        );
     }
 
     #[test]
