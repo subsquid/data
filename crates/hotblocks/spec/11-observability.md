@@ -24,6 +24,21 @@ surface of the binding (13 §5) with bounded cardinality.
   `prepare`, `tables`, `commit`, `retention`, `block_hash_index`, and
   `transaction_hash_index`; hash-index samples are nested within `commit` or `retention`
   and include work repeated by optimistic-transaction retries.
+  Upstream of those stages, the per-dataset ingest task is one serial pipeline, and it can
+  saturate a single thread while total process CPU stays flat and no lag shows yet.
+  `hotblocks_ingest_busy_seconds_total{dataset}` counts the wall-clock time the task works:
+  every poll of its sources, which decompress, split and parse responses inside the poll, plus
+  handling what they yield (block push, spills, chunk finishing, fork resets). Its rate is the
+  task's busy fraction, and near 1 the task is about to fall behind. With several sources,
+  each source's copy of a block is parsed before the duplicate is dropped, and that parsing
+  counts as busy. `hotblocks_ingest_write_wait_seconds_total{dataset}` counts the time the
+  task is blocked on the write side (chunk or finalized-head hand-over, fork rollback point).
+  Neither counter includes time spent awaiting a source. Both are wall-clock time, not CPU
+  time, and both include the phase in progress at every scrape. Query windows still need to
+  be several scrape intervals long, and a short window over a single long event can read
+  near 1 or 0. Time between a wake-up and the task actually being polled counts as waiting
+  or write wait, never as busy, so with starved runtime workers ingest can lag at a low busy
+  fraction.
 - **OB-4 (Query metrics).** Per dataset × query class × outcome (success / each error
   class / truncation per RP-15): counts, latency distributions (TTFB, total), emitted
   bytes/blocks, coverage sizes; current in-flight and waiting counts against their caps

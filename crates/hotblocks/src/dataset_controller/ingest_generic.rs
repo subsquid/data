@@ -1,5 +1,6 @@
 use std::{
     fmt::{Display, Formatter},
+    future::{Future, poll_fn},
     time::Instant
 };
 
@@ -15,7 +16,7 @@ use tracing::{debug, field::valuable, info, warn};
 use crate::{
     dataset_controller::write_controller::Rollback,
     errors::DataAvailabilityChangedDuringFinalizedReplay,
-    metrics::{WriteStage, report_withheld_flush, report_write_duration}
+    metrics::{IngestClock, IngestPhase, WriteStage, report_withheld_flush, report_write_duration}
 };
 
 pub enum IngestMessage {
@@ -126,7 +127,8 @@ pub struct IngestGeneric<DC, CB> {
     /// No chunk may be emitted before it covers this block ([`Rollback::reach_at_least`]).
     flush_floor: Option<BlockNumber>,
     /// Whether the current withholding episode has already been warned about and counted.
-    withholding: bool
+    withholding: bool,
+    clock: IngestClock
 }
 
 impl<DS, CB> IngestGeneric<DS, CB>
@@ -157,38 +159,65 @@ where
             last_block_time: None,
             data_mask: DataMask::default(),
             flush_floor: None,
-            withholding: false
+            withholding: false,
+            clock: IngestClock::new(dataset_id)
         }
     }
 
+    /// Every poll of the source is busy time, since the source decompresses, splits and parses
+    /// its responses inside it; a poll that returns `Pending` is waiting. Handling the event is busy
+    /// time too, except where it blocks on the write side.
     pub async fn run(mut self) -> anyhow::Result<()> {
-        while let Some(event) = self.data_source.next().await {
-            match event {
-                DataEvent::FinalizedHead(head) => {
-                    self.set_finalized_head(head.number, &head.hash);
-                    if head.number < self.first_block {
-                        self.message_sender.send(IngestMessage::FinalizedHead(head)).await?;
-                    }
+        loop {
+            let event = poll_fn(|cx| {
+                self.clock.enter(IngestPhase::Busy);
+                let polled = self.data_source.poll_next_unpin(cx);
+                if polled.is_pending() {
+                    self.clock.enter(IngestPhase::Waiting);
                 }
-                DataEvent::Block { block, is_final } => {
-                    let data_mask = block.data_availability_mask();
-                    if self.data_mask != data_mask {
-                        self.flush().await?;
-                        // Masks can't share a chunk, and the flush floor can't be waived.
-                        ensure!(
-                            self.buffered_blocks == 0,
-                            DataAvailabilityChangedDuringFinalizedReplay {
-                                block_number: block.number()
-                            }
-                        );
-                        self.data_mask = data_mask
-                    }
-                    self.push_block(block, is_final)?;
-                    self.maybe_flush().await?
+                polled
+            })
+            .await;
+            let Some(event) = event else {
+                break;
+            };
+            let handled = self.handle_event(event).await;
+            self.clock.enter(IngestPhase::Waiting);
+            handled?
+        }
+        Ok(())
+    }
+
+    async fn handle_event(&mut self, event: DataEvent<CB::Block>) -> anyhow::Result<()> {
+        match event {
+            DataEvent::FinalizedHead(head) => {
+                self.set_finalized_head(head.number, &head.hash);
+                if head.number < self.first_block {
+                    waiting_on_write(
+                        &self.clock,
+                        self.message_sender.send(IngestMessage::FinalizedHead(head))
+                    )
+                    .await?;
                 }
-                DataEvent::Fork(prev_blocks) => self.handle_fork(prev_blocks).await?,
-                DataEvent::MaybeOnHead => self.flush().await?
             }
+            DataEvent::Block { block, is_final } => {
+                let data_mask = block.data_availability_mask();
+                if self.data_mask != data_mask {
+                    self.flush().await?;
+                    // Masks can't share a chunk, and the flush floor can't be waived.
+                    ensure!(
+                        self.buffered_blocks == 0,
+                        DataAvailabilityChangedDuringFinalizedReplay {
+                            block_number: block.number()
+                        }
+                    );
+                    self.data_mask = data_mask
+                }
+                self.push_block(block, is_final)?;
+                self.maybe_flush().await?
+            }
+            DataEvent::Fork(prev_blocks) => self.handle_fork(prev_blocks).await?,
+            DataEvent::MaybeOnHead => self.flush().await?
         }
         Ok(())
     }
@@ -202,15 +231,14 @@ where
 
         let (rollback_sender, rollback_recv) = tokio::sync::oneshot::channel();
 
-        self.message_sender
-            .send(IngestMessage::Fork {
-                prev_blocks,
-                rollback_sender
-            })
-            .await?;
+        let fork = IngestMessage::Fork {
+            prev_blocks,
+            rollback_sender
+        };
+        waiting_on_write(&self.clock, self.message_sender.send(fork)).await?;
 
         self.with_blocking_builder(|b| b.clear()).await;
-        let rollback = rollback_recv.await?;
+        let rollback = waiting_on_write(&self.clock, rollback_recv).await?;
 
         info!(
             resume_from = rollback.resume_from,
@@ -320,18 +348,17 @@ where
         self.buffered_blocks = 0;
         self.first_block = last_block + 1;
 
-        self.message_sender
-            .send(IngestMessage::NewChunk(NewChunk {
-                finalized_head: self.finalized_head.clone(),
-                parent_block_hash,
-                first_block,
-                last_block,
-                last_block_hash,
-                first_block_time: self.first_block_time,
-                last_block_time: self.last_block_time,
-                tables
-            }))
-            .await?;
+        let chunk = IngestMessage::NewChunk(NewChunk {
+            finalized_head: self.finalized_head.clone(),
+            parent_block_hash,
+            first_block,
+            last_block,
+            last_block_hash,
+            first_block_time: self.first_block_time,
+            last_block_time: self.last_block_time,
+            tables
+        });
+        waiting_on_write(&self.clock, self.message_sender.send(chunk)).await?;
 
         Ok(())
     }
@@ -373,6 +400,14 @@ where
     }
 }
 
+/// Awaits the write side (the channel holds one message), as write wait rather than busy time.
+async fn waiting_on_write<F: Future>(clock: &IngestClock, future: F) -> F::Output {
+    let resumed = clock.enter(IngestPhase::WriteWait);
+    let output = future.await;
+    clock.enter(resumed);
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -384,6 +419,7 @@ mod tests {
     use sqd_data::hyperliquid_fills::{model::Block, tables::HyperliquidFillsChunkBuilder};
 
     use super::*;
+    use crate::metrics::IngestTimeProbe;
 
     struct TestSource {
         next_block: BlockNumber,
@@ -413,6 +449,273 @@ mod tests {
         fn get_parent_block_hash(&self) -> Option<&str> {
             self.parent_block_hash.as_deref()
         }
+    }
+
+    /// Replays `events`, then stays pending forever: an idle source.
+    struct ScriptedSource {
+        events: std::collections::VecDeque<DataEvent<Block>>,
+        next_block: BlockNumber
+    }
+
+    impl Stream for ScriptedSource {
+        type Item = DataEvent<Block>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.events.pop_front() {
+                Some(event) => Poll::Ready(Some(event)),
+                None => Poll::Pending
+            }
+        }
+    }
+
+    impl DataSource for ScriptedSource {
+        type Block = Block;
+
+        fn set_position(&mut self, next_block: BlockNumber, _parent_block_hash: Option<&str>) {
+            self.next_block = next_block;
+        }
+
+        fn get_next_block(&self) -> BlockNumber {
+            self.next_block
+        }
+
+        fn get_parent_block_hash(&self) -> Option<&str> {
+            None
+        }
+    }
+
+    fn chained_fills_block(number: BlockNumber) -> Block {
+        serde_json::from_value(serde_json::json!({
+            "header": {
+                "number": number,
+                "hash": format!("0x{number:x}"),
+                "parentHash": format!("0x{:x}", number - 1),
+                "timestamp": 1_760_000_000_000i64 + number as i64
+            },
+            "fills": []
+        }))
+        .unwrap()
+    }
+
+    fn block_event(number: BlockNumber) -> DataEvent<Block> {
+        DataEvent::Block {
+            block: chained_fills_block(number),
+            is_final: false
+        }
+    }
+
+    async fn expect_chunk(receiver: &mut tokio::sync::mpsc::Receiver<IngestMessage>) -> (BlockNumber, BlockNumber) {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("ingest must emit a chunk")
+            .expect("ingest must still be running");
+        let IngestMessage::NewChunk(chunk) = msg else {
+            panic!("expected a new chunk")
+        };
+        (chunk.first_block, chunk.last_block)
+    }
+
+    /// `MaybeOnHead` closes the buffered blocks into one chunk; the next chunk starts after it.
+    #[tokio::test]
+    async fn run_emits_a_chunk_per_head_signal() {
+        let (message_sender, mut message_receiver) = tokio::sync::mpsc::channel(1);
+        let source = ScriptedSource {
+            events: [
+                block_event(100),
+                block_event(101),
+                block_event(102),
+                DataEvent::MaybeOnHead,
+                block_event(103),
+                DataEvent::MaybeOnHead
+            ]
+            .into(),
+            next_block: 100
+        };
+        let ingest = IngestGeneric::new(
+            DatasetId::from_str("run-emits-chunks"),
+            source,
+            HyperliquidFillsChunkBuilder::new(),
+            message_sender,
+            DEFAULT_SPILL_BOUND_BYTES
+        );
+        let task = tokio::spawn(ingest.run());
+
+        assert_eq!(expect_chunk(&mut message_receiver).await, (100, 102));
+        assert_eq!(expect_chunk(&mut message_receiver).await, (103, 103));
+        task.abort();
+    }
+
+    /// Busy time is handling source events, not waiting: neither on a source with nothing new nor
+    /// on a write side that has not taken the previous chunk yet. A current-thread runtime runs the
+    /// ingest task only while this test awaits, so its counters are read between its steps.
+    #[tokio::test]
+    async fn busy_time_excludes_waiting_on_the_source_and_the_write_side() {
+        const WRITE_STALL: std::time::Duration = std::time::Duration::from_millis(300);
+
+        let dataset_id = DatasetId::from_str("ingest-busy-excludes-waits");
+        let time = IngestTimeProbe(dataset_id);
+        let (message_sender, mut message_receiver) = tokio::sync::mpsc::channel(1);
+        let source = ScriptedSource {
+            events: [
+                block_event(100),
+                block_event(101),
+                DataEvent::MaybeOnHead,
+                block_event(102),
+                DataEvent::MaybeOnHead
+            ]
+            .into(),
+            next_block: 100
+        };
+        let ingest = IngestGeneric::new(
+            dataset_id,
+            source,
+            HyperliquidFillsChunkBuilder::new(),
+            message_sender,
+            DEFAULT_SPILL_BOUND_BYTES
+        );
+        let task = tokio::spawn(ingest.run());
+
+        // The first chunk fills the channel; handing over the second blocks until it is taken.
+        tokio::time::sleep(WRITE_STALL).await;
+        assert_eq!(expect_chunk(&mut message_receiver).await, (100, 101));
+        assert_eq!(expect_chunk(&mut message_receiver).await, (102, 102));
+        // Let the task account for the second hand-over and go back to waiting on the source.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let busy = time.busy_seconds();
+        let write_wait = time.write_wait_seconds();
+        assert!(busy > 0.0, "handling blocks advanced no busy time");
+        assert!(
+            write_wait >= WRITE_STALL.as_secs_f64() * 0.5,
+            "the stalled hand-over was not counted as write wait: {write_wait}s"
+        );
+        assert!(
+            busy < write_wait,
+            "busy time {busy}s must not include the {write_wait}s spent blocked on the write side"
+        );
+
+        // The source has nothing more: an idle ingest accrues no busy time.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            time.busy_seconds(),
+            busy,
+            "waiting on an idle source was counted as busy"
+        );
+        assert_eq!(time.write_wait_seconds(), write_wait);
+        task.abort();
+    }
+
+    /// A source that does `work` of synchronous computation in every poll that yields an event,
+    /// as decompressing and splitting a response body does inside `next()`.
+    struct WorkingSource {
+        inner: ScriptedSource,
+        work: std::time::Duration
+    }
+
+    impl Stream for WorkingSource {
+        type Item = DataEvent<Block>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let polled = Pin::new(&mut self.inner).poll_next(cx);
+            if polled.is_ready() {
+                let started = Instant::now();
+                while started.elapsed() < self.work {
+                    std::hint::spin_loop();
+                }
+            }
+            polled
+        }
+    }
+
+    impl DataSource for WorkingSource {
+        type Block = Block;
+
+        fn set_position(&mut self, next_block: BlockNumber, parent_block_hash: Option<&str>) {
+            self.inner.set_position(next_block, parent_block_hash)
+        }
+
+        fn get_next_block(&self) -> BlockNumber {
+            self.inner.get_next_block()
+        }
+
+        fn get_parent_block_hash(&self) -> Option<&str> {
+            self.inner.get_parent_block_hash()
+        }
+    }
+
+    /// Work done inside the source's poll runs on the ingest task and is busy time, wherever in
+    /// the source it happens.
+    #[tokio::test]
+    async fn work_inside_source_polls_is_busy_time() {
+        const WORK: std::time::Duration = std::time::Duration::from_millis(100);
+
+        let dataset_id = DatasetId::from_str("ingest-busy-source-polls");
+        let time = IngestTimeProbe(dataset_id);
+        let (message_sender, mut message_receiver) = tokio::sync::mpsc::channel(1);
+        let source = WorkingSource {
+            inner: ScriptedSource {
+                events: [block_event(100), block_event(101), DataEvent::MaybeOnHead].into(),
+                next_block: 100
+            },
+            work: WORK
+        };
+        let ingest = IngestGeneric::new(
+            dataset_id,
+            source,
+            HyperliquidFillsChunkBuilder::new(),
+            message_sender,
+            DEFAULT_SPILL_BOUND_BYTES
+        );
+        let task = tokio::spawn(ingest.run());
+
+        assert_eq!(expect_chunk(&mut message_receiver).await, (100, 101));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let busy = time.busy_seconds();
+        assert!(
+            busy >= 3.0 * WORK.as_secs_f64(),
+            "three polls doing {WORK:?} of work each read as only {busy}s of busy time"
+        );
+        task.abort();
+    }
+
+    /// A long wait accrues while it lasts, not only once it ends: a scrape in the middle of a
+    /// write-side stall must already see it.
+    #[tokio::test]
+    async fn a_write_side_stall_accrues_while_it_lasts() {
+        const STALL: std::time::Duration = std::time::Duration::from_millis(400);
+
+        let dataset_id = DatasetId::from_str("ingest-write-wait-accrues");
+        let time = IngestTimeProbe(dataset_id);
+        let (message_sender, mut message_receiver) = tokio::sync::mpsc::channel(1);
+        let source = ScriptedSource {
+            events: [
+                block_event(100),
+                DataEvent::MaybeOnHead,
+                block_event(101),
+                DataEvent::MaybeOnHead
+            ]
+            .into(),
+            next_block: 100
+        };
+        let ingest = IngestGeneric::new(
+            dataset_id,
+            source,
+            HyperliquidFillsChunkBuilder::new(),
+            message_sender,
+            DEFAULT_SPILL_BOUND_BYTES
+        );
+        let task = tokio::spawn(ingest.run());
+
+        // The first chunk fills the channel; the second hand-over is still blocked.
+        tokio::time::sleep(STALL).await;
+        let mid_stall = time.write_wait_seconds();
+        assert!(
+            mid_stall >= 0.5 * STALL.as_secs_f64(),
+            "{STALL:?} into a write-side stall, write wait reads {mid_stall}s"
+        );
+        assert_eq!(expect_chunk(&mut message_receiver).await, (100, 100));
+        assert_eq!(expect_chunk(&mut message_receiver).await, (101, 101));
+        task.abort();
     }
 
     fn fills_block() -> Block {
