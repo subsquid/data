@@ -11,6 +11,7 @@ use sqd_data::{
 use sqd_primitives::BlockNumber;
 
 use crate::{
+    block_time::BlockTimeChecks,
     cli::{Cli, NetworkKind},
     fs::{create_fs, S3Options},
     ingest::ingest_from_service,
@@ -57,6 +58,9 @@ pub async fn run(args: Cli) -> anyhow::Result<()> {
         tokio::spawn(server);
     }
 
+    let block_time_config = args.block_time_config();
+    tracing::info!(config = ?block_time_config, "block time checks");
+
     let (chunk_sender, chunk_receiver) = tokio::sync::mpsc::channel(5);
 
     macro_rules! proc {
@@ -71,6 +75,7 @@ pub async fn run(args: Cli) -> anyhow::Result<()> {
             proc.set_max_chunk_size(args.chunk_size);
             proc.set_max_num_rows(args.max_num_rows);
             proc.set_validate_chain_continuity(args.validate_chain_continuity);
+            proc.set_block_time_checks(BlockTimeChecks::new(block_time_config.clone(), args.dest.clone()));
             tokio::spawn(proc.run(block_stream))
         }};
     }

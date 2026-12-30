@@ -1,6 +1,6 @@
 //! A fake ingest data service: answers `POST /` with `{from, to}` by streaming blocks as NDJSON,
 //! Hyperliquid fills blocks (with no fills) unless the test supplies its own lines. Each request follows the next scripted behaviour, then
-//! `Behaviour::Normal`.
+//! `Behaviour::Normal`; a paced ingest (`FakeIngest::start_paced`) follows no script.
 
 use std::{
     collections::VecDeque,
@@ -42,9 +42,19 @@ struct BlockRange {
     to: Option<u64>
 }
 
+/// A head that grows in real time: block `n` becomes available at `start_ms + n * interval_ms`
+/// (Unix milliseconds) and is the line `line(n, that time)`
+#[derive(Clone, Copy)]
+struct Paced {
+    start_ms: i64,
+    interval_ms: i64,
+    line: fn(u64, i64) -> String
+}
+
 struct Inner {
     last_available: u64,
     block_line: fn(u64) -> String,
+    paced: Option<Paced>,
     script: VecDeque<Behaviour>,
     requests: Vec<(u64, Option<u64>)>
 }
@@ -70,6 +80,7 @@ impl FakeIngest {
             inner: Arc::new(Mutex::new(Inner {
                 last_available,
                 block_line,
+                paced: None,
                 script: script.into(),
                 requests: Vec::new()
             }))
@@ -90,6 +101,7 @@ impl FakeIngest {
             inner: Arc::new(Mutex::new(Inner {
                 last_available,
                 block_line,
+                paced: None,
                 script: script.into(),
                 requests: Vec::new()
             }))
@@ -106,6 +118,20 @@ impl FakeIngest {
         (ingest, addr)
     }
 
+    /// A source at the head of a chain that makes a block every `interval_ms`, from now on:
+    /// block `n` becomes available `n * interval_ms` from now, as the line `line(n, the Unix
+    /// milliseconds it became available at)`. Every response holds the blocks available, then
+    /// ends.
+    pub async fn start_paced(interval_ms: i64, line: fn(u64, i64) -> String) -> (FakeIngest, SocketAddr) {
+        let (ingest, addr) = FakeIngest::start_with_blocks(0, vec![], block_line).await;
+        ingest.inner.lock().unwrap().paced = Some(Paced {
+            start_ms: unix_millis(),
+            interval_ms,
+            line
+        });
+        (ingest, addr)
+    }
+
     /// `(from, to)` of every request so far
     pub fn requests(&self) -> Vec<(u64, Option<u64>)> {
         self.inner.lock().unwrap().requests.clone()
@@ -117,6 +143,11 @@ pub fn block_hash(number: u64) -> String {
 }
 
 pub fn block_line(number: u64) -> String {
+    fills_block_line(number, 1_700_000_000_000i64 + number as i64 * 1000)
+}
+
+/// A Hyperliquid fills block with no fills, with the time `timestamp_ms`
+pub fn fills_block_line(number: u64, timestamp_ms: i64) -> String {
     let parent = if number == 0 {
         format!("0x{:064x}", 0)
     } else {
@@ -127,20 +158,40 @@ pub fn block_line(number: u64) -> String {
         number,
         block_hash(number),
         parent,
-        1_700_000_000_000u64 + number * 1000
+        timestamp_ms
     )
 }
 
+pub fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
 async fn handle(State(ingest): State<FakeIngest>, Json(range): Json<BlockRange>) -> Response {
-    let (behaviour, last_available, block_line) = {
+    let (behaviour, last_available, block_line, paced) = {
         let mut inner = ingest.inner.lock().unwrap();
         inner.requests.push((range.from, range.to));
         (
             inner.script.pop_front().unwrap_or(Behaviour::Normal),
             inner.last_available,
-            inner.block_line
+            inner.block_line,
+            inner.paced
         )
     };
+    if let Some(paced) = paced {
+        let elapsed = unix_millis() - paced.start_ms;
+        if elapsed < 0 {
+            return (StatusCode::OK, [("content-type", "text/plain")], Body::empty()).into_response();
+        }
+        let available = (elapsed / paced.interval_ms) as u64;
+        let last = range.to.map_or(available, |to| to.min(available));
+        let body: String = (range.from..=last)
+            .map(|n| (paced.line)(n, paced.start_ms + n as i64 * paced.interval_ms))
+            .collect();
+        return (StatusCode::OK, [("content-type", "text/plain")], body).into_response();
+    }
     let last = range.to.map_or(last_available, |to| to.min(last_available));
     let lines = (range.from..=last).map(block_line);
 
