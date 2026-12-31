@@ -555,3 +555,201 @@ async fn stores_tempo_configurable_account_signatures() {
     assert_eq!(key_signatures, vec![None, rlp.clone()]);
     assert_eq!(aa_signatures, vec![rlp]);
 }
+
+// --- block time checks ---
+
+const STEP_BACKS: &str = r#"sqd_writer_block_time_anomalies_total{anomaly="step_back"}"#;
+const MISSING: &str = r#"sqd_writer_block_time_anomalies_total{anomaly="missing_after_known"}"#;
+const BEHIND: &str = r#"sqd_writer_block_time_anomalies_total{anomaly="behind_wall_clock"}"#;
+const FOLLOWING: &str = "sqd_writer_following_head";
+const HOUR_MS: i64 = 3600 * 1000;
+
+/// Blocks a second apart, but block 25 is a millisecond earlier than block 24
+fn step_back_at_25(number: u64) -> String {
+    let time = 1_700_000_000_000i64 + number as i64 * 1000;
+    support::ingest::fills_block_line(number, if number == 25 { time - 1001 } else { time })
+}
+
+/// Blocks a second apart, but block 30 has time 0
+fn no_time_at_30(number: u64) -> String {
+    let time = 1_700_000_000_000i64 + number as i64 * 1000;
+    support::ingest::fills_block_line(number, if number == 30 { 0 } else { time })
+}
+
+fn on_time(number: u64, available_ms: i64) -> String {
+    support::ingest::fills_block_line(number, available_ms)
+}
+
+/// As a source that reads zone-less times as local time on a host 3 h west of UTC would
+fn three_hours_late(number: u64, available_ms: i64) -> String {
+    support::ingest::fills_block_line(number, available_ms - 3 * HOUR_MS)
+}
+
+fn three_hours_early(number: u64, available_ms: i64) -> String {
+    support::ingest::fills_block_line(number, available_ms + 3 * HOUR_MS)
+}
+
+/// The first metrics page for which `ready` holds, within `RUN`
+async fn scrape_until(port: u16, ready: impl Fn(&str) -> bool) -> String {
+    let wait = async {
+        loop {
+            if let Some(page) = scrape(port).await {
+                if ready(&page) {
+                    return page;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(RUN, wait).await.expect("the metrics get there")
+}
+
+#[tokio::test]
+async fn writes_and_counts_a_block_whose_time_steps_back() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start_with_blocks(59, vec![], step_back_at_25).await;
+    let port = free_port();
+    let port_arg = port.to_string();
+    let mut writer = Writer::spawn_with(s3_addr, ingest_addr, 0, None, &["--prom-port", &port_arg]);
+
+    let page = scrape_until(port, |page| {
+        sample(page, "sqd_latest_saved_block_number").is_some_and(|n| n >= 30.0)
+    })
+    .await;
+
+    // the default never stalls the writer: the block is written, the anomaly counted
+    assert_eq!(sample(&page, STEP_BACKS), Some(1.0), "{page}");
+    assert_eq!(sample(&page, MISSING), None, "{page}");
+    assert!(
+        writer.wait(Duration::from_millis(10)).await.is_none(),
+        "the writer exited"
+    );
+    let chunks = complete_chunks(&s3.keys());
+    assert_covers(&chunks, 0, chunks.last().unwrap().1);
+    assert!(chunks.last().unwrap().1 >= 25, "{chunks:?}");
+}
+
+#[tokio::test]
+async fn strict_stops_before_writing_a_block_whose_time_steps_back() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start_with_blocks(1000, vec![], step_back_at_25).await;
+
+    let status = Writer::spawn_with(s3_addr, ingest_addr, 0, Some(59), &["--block-time-strict"])
+        .wait(RUN)
+        .await
+        .expect("exits");
+
+    assert!(!status.success(), "{status}");
+    let chunks = complete_chunks(&s3.keys());
+    assert!(chunks.iter().all(|&(_, last)| last < 25), "{chunks:?}");
+}
+
+#[tokio::test]
+async fn strict_does_not_stop_on_a_flag_only_check() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start_with_blocks(1000, vec![], step_back_at_25).await;
+
+    let args = ["--block-time-strict", "--block-time-order", "flag-only"];
+    let status = Writer::spawn_with(s3_addr, ingest_addr, 0, Some(59), &args)
+        .wait(RUN)
+        .await
+        .expect("exits");
+
+    assert!(status.success(), "{status}");
+    assert_stored_blocks(&s3, 0, 59);
+}
+
+#[tokio::test]
+async fn a_block_with_no_time_after_known_ones_is_written_or_stops_a_strict_writer() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start_with_blocks(1000, vec![], no_time_at_30).await;
+    let status = Writer::spawn_with(s3_addr, ingest_addr, 0, Some(59), &[])
+        .wait(RUN)
+        .await
+        .expect("exits");
+    assert!(status.success(), "{status}");
+    assert_stored_blocks(&s3, 0, 59);
+
+    let (s3, s3_addr) = FakeS3::start().await;
+    let status = Writer::spawn_with(s3_addr, ingest_addr, 0, Some(59), &["--block-time-strict"])
+        .wait(RUN)
+        .await
+        .expect("exits");
+    assert!(!status.success(), "{status}");
+    let chunks = complete_chunks(&s3.keys());
+    assert!(chunks.iter().all(|&(_, last)| last < 30), "{chunks:?}");
+}
+
+#[tokio::test]
+async fn history_is_never_checked_against_the_wall_clock() {
+    let (s3, s3_addr) = FakeS3::start().await;
+    // blocks from 2023, all available at once
+    let (_ingest, ingest_addr) = FakeIngest::start(2000, vec![]).await;
+    let port = free_port();
+    let port_arg = port.to_string();
+    let args = ["--prom-port", &port_arg, "--block-time-head-window", "1"];
+    let _writer = Writer::spawn_with(s3_addr, ingest_addr, 0, None, &args);
+
+    let page = scrape_until(port, |page| {
+        sample(page, "sqd_latest_processed_block_number") == Some(2000.0)
+    })
+    .await;
+
+    assert_eq!(sample(&page, FOLLOWING), Some(0.0), "{page}");
+    assert!(!page.contains("sqd_writer_block_time_anomalies_total{"), "{page}");
+    let _ = s3;
+}
+
+/// Spawns a writer on a source at the head making a block every 100 ms, each `line`
+fn spawn_at_head(s3: std::net::SocketAddr, ingest: std::net::SocketAddr, port: u16, extra: &[&str]) -> Writer {
+    let port_arg = port.to_string();
+    let mut args = vec!["--prom-port", &port_arg, "--block-time-head-window", "8"];
+    args.extend_from_slice(extra);
+    Writer::spawn_with(s3, ingest, 0, None, &args)
+}
+
+#[tokio::test]
+async fn block_times_on_the_wall_clock_pass_at_the_head() {
+    let (_s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start_paced(100, on_time).await;
+    let port = free_port();
+    let mut writer = spawn_at_head(s3_addr, ingest_addr, port, &[]);
+
+    scrape_until(port, |page| sample(page, FOLLOWING) == Some(1.0)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let page = scrape(port).await.expect("metrics are served");
+    assert_eq!(sample(&page, FOLLOWING), Some(1.0), "{page}");
+    assert!(!page.contains("sqd_writer_block_time_anomalies_total{"), "{page}");
+    assert!(
+        writer.wait(Duration::from_millis(10)).await.is_none(),
+        "the writer exited"
+    );
+}
+
+#[tokio::test]
+async fn block_times_hours_off_the_wall_clock_are_flagged_at_the_head() {
+    let (_s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start_paced(100, three_hours_late).await;
+    let port = free_port();
+    let mut writer = spawn_at_head(s3_addr, ingest_addr, port, &[]);
+
+    // the shift does not hide the head: the blocks still come at the chain's pace
+    let page = scrape_until(port, |page| sample(page, BEHIND).is_some_and(|n| n >= 5.0)).await;
+    assert_eq!(sample(&page, FOLLOWING), Some(1.0), "{page}");
+    assert!(
+        writer.wait(Duration::from_millis(10)).await.is_none(),
+        "the writer exited"
+    );
+}
+
+#[tokio::test]
+async fn strict_stops_at_the_head_on_block_times_hours_off_the_wall_clock() {
+    let (_s3, s3_addr) = FakeS3::start().await;
+    let (_ingest, ingest_addr) = FakeIngest::start_paced(100, three_hours_early).await;
+    let port = free_port();
+    let mut writer = spawn_at_head(s3_addr, ingest_addr, port, &["--block-time-strict"]);
+
+    let status = writer.wait(RUN).await.expect("exits");
+    assert!(!status.success(), "{status}");
+}

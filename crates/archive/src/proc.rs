@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroUsize,
     pin::pin,
-    time::{Duration, Instant}
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH}
 };
 
 use anyhow::ensure;
@@ -11,7 +11,10 @@ use sqd_data_core::BlockChunkBuilder;
 use sqd_primitives::{Block, BlockNumber, DataMask};
 use tracing::{enabled, info, Level};
 
-use crate::{chunk_writer::ChunkWriter, layout::ChunkTracker, metrics, progress::Progress, writer::WriterItem};
+use crate::{
+    block_time::BlockTimeChecks, chunk_writer::ChunkWriter, layout::ChunkTracker, metrics, progress::Progress,
+    writer::WriterItem
+};
 
 pub struct Proc<B> {
     chunk_writer: ChunkWriter<B>,
@@ -20,6 +23,7 @@ pub struct Proc<B> {
     max_chunk_size_mb: usize,
     max_num_rows: usize,
     validate_chain_continuity: bool,
+    block_time_checks: Option<BlockTimeChecks>,
     mask: DataMask,
     blocks_buffered: usize,
     first_block: BlockNumber,
@@ -45,6 +49,7 @@ impl<B: BlockChunkBuilder<Block: Block>> Proc<B> {
             max_chunk_size_mb: 4096,
             max_num_rows: 200_000,
             validate_chain_continuity: true,
+            block_time_checks: None,
             mask: DataMask::default(),
             blocks_buffered: 0,
             first_block,
@@ -68,11 +73,23 @@ impl<B: BlockChunkBuilder<Block: Block>> Proc<B> {
         self.validate_chain_continuity = value;
     }
 
+    pub fn set_block_time_checks(&mut self, checks: BlockTimeChecks) {
+        self.block_time_checks = Some(checks);
+    }
+
     pub async fn run(mut self, block_stream: impl Stream<Item = anyhow::Result<B::Block>>) -> anyhow::Result<()> {
         let mut block_stream = pin!(block_stream);
         let mut start = true;
 
-        while let Some(block) = block_stream.try_next().await? {
+        loop {
+            // only the wait for the source: the time spent on a block (pushing it, submitting a
+            // chunk) is not counted
+            let asked = Instant::now();
+            let Some(block) = block_stream.try_next().await? else {
+                break;
+            };
+            let waited = asked.elapsed();
+
             if start {
                 start = false;
                 if let Some(hash) = self.chunk_tracker.prev_chunk_hash() {
@@ -94,6 +111,10 @@ impl<B: BlockChunkBuilder<Block: Block>> Proc<B> {
                         block.parent_hash()
                     );
                 }
+            }
+
+            if let Some(checks) = &mut self.block_time_checks {
+                checks.check_and_report(block.number(), block.hash(), block.timestamp(), waited, unix_millis())?;
             }
 
             if self.mask != block.data_availability_mask() {
@@ -177,6 +198,11 @@ impl<B: BlockChunkBuilder<Block: Block>> Proc<B> {
             self.progress.speed().round(),
         );
     }
+}
+
+fn unix_millis() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(now.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn short_hash(value: &str) -> &str {

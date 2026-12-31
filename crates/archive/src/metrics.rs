@@ -22,6 +22,8 @@ pub static CURRENT_CHUNK_DEADLINE: LazyLock<Gauge<f64, AtomicU64>> = LazyLock::n
 pub static PENDING_CHUNKS: LazyLock<Gauge<i64, AtomicI64>> = LazyLock::new(Gauge::default);
 static S3_ATTEMPTS: LazyLock<Family<Labels, Counter>> = LazyLock::new(Family::default);
 static SOURCE_RECONNECTS: LazyLock<Family<Labels, Counter>> = LazyLock::new(Family::default);
+static BLOCK_TIME_ANOMALIES: LazyLock<Family<Labels, Counter>> = LazyLock::new(Family::default);
+pub static FOLLOWING_HEAD: LazyLock<Gauge<i64, AtomicI64>> = LazyLock::new(Gauge::default);
 
 pub fn s3_attempt(operation: &str, result: &'static str) {
     S3_ATTEMPTS
@@ -35,6 +37,12 @@ pub fn s3_attempt(operation: &str, result: &'static str) {
 pub fn source_reconnect(reason: &'static str) {
     SOURCE_RECONNECTS
         .get_or_create(&vec![("reason", reason.to_string())])
+        .inc();
+}
+
+pub fn block_time_anomaly(anomaly: &'static str) {
+    BLOCK_TIME_ANOMALIES
+        .get_or_create(&vec![("anomaly", anomaly.to_string())])
         .inc();
 }
 
@@ -89,5 +97,17 @@ pub fn register_metrics(registry: &mut Registry) {
         "sqd_writer_source_reconnects",
         "Reconnects to the data source by reason",
         SOURCE_RECONNECTS.clone()
+    );
+    registry.register(
+        "sqd_writer_block_time_anomalies",
+        "Block time anomalies found, by anomaly (step_back, missing_after_known, \
+         ahead_of_wall_clock, behind_wall_clock)",
+        BLOCK_TIME_ANOMALIES.clone()
+    );
+    registry.register(
+        "sqd_writer_following_head",
+        "1 while blocks come at about the pace the chain makes them, so block times are checked \
+         against the wall clock; 0 otherwise",
+        FOLLOWING_HEAD.clone()
     );
 }

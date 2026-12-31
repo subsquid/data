@@ -2,6 +2,8 @@ use clap::{value_parser, Parser, ValueEnum};
 use sqd_primitives::BlockNumber;
 use url::Url;
 
+use crate::block_time::{self, CheckMode};
+
 #[derive(ValueEnum, Clone, Debug)]
 pub enum NetworkKind {
     Bitcoin,
@@ -92,7 +94,67 @@ pub struct Cli {
     /// seconds. Large chunks get more: the bound grows with the time their uploads may take,
     /// retries included
     #[arg(long, value_name = "SECS", default_value_t = 3 * 3600, value_parser = value_parser!(u64).range(1..))]
-    pub stall_timeout: u64
+    pub stall_timeout: u64,
+
+    /// End the process with an error, before writing the block, on a block time anomaly found by
+    /// a check in `full` mode. Off by default: an anomaly is logged and counted, and the block is
+    /// written
+    #[arg(long)]
+    pub block_time_strict: bool,
+
+    /// Check that a block's time is not earlier than its parent's and is present when an
+    /// earlier block's was. Default: flag-only for solana and bitcoin, whose block times can
+    /// step back; full for the other kinds
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub block_time_order: Option<CheckMode>,
+
+    /// How far a block's time may be earlier than its parent's, in seconds. Default: 60 for
+    /// solana, 7200 for bitcoin, 0 for the other kinds
+    #[arg(long, value_name = "SECS")]
+    pub block_time_max_step_back: Option<u64>,
+
+    /// While the writer follows the head of its source, check that block times are close to the
+    /// wall clock. Default: off for bitcoin, whose block times can be hours off the wall clock;
+    /// full for the other kinds
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub block_time_wall_clock: Option<CheckMode>,
+
+    /// How far a block's time may be behind the wall clock while the writer follows the head, in
+    /// seconds
+    #[arg(long, value_name = "SECS", default_value_t = block_time::DEFAULT_MAX_LAG_SECS)]
+    pub block_time_max_lag: u64,
+
+    /// How far a block's time may be ahead of the wall clock while the writer follows the head,
+    /// in seconds
+    #[arg(long, value_name = "SECS", default_value_t = block_time::DEFAULT_MAX_LEAD_SECS)]
+    pub block_time_max_lead: u64,
+
+    /// Time spent waiting for the source over which the writer measures whether it follows the
+    /// head, in seconds
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = block_time::DEFAULT_HEAD_WINDOW_SECS,
+        value_parser = value_parser!(u64).range(1..)
+    )]
+    pub block_time_head_window: u64
+}
+
+impl Cli {
+    /// The block time checks, with the network kind's defaults for what is not given
+    pub fn block_time_config(&self) -> block_time::Config {
+        let (order, max_step_back, wall_clock) = block_time::kind_defaults(&self.network_kind);
+        let ms = |secs: u64| i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        block_time::Config {
+            strict: self.block_time_strict,
+            order: self.block_time_order.unwrap_or(order),
+            max_step_back_ms: ms(self.block_time_max_step_back.unwrap_or(max_step_back)),
+            wall_clock: self.block_time_wall_clock.unwrap_or(wall_clock),
+            max_lag_ms: ms(self.block_time_max_lag),
+            max_lead_ms: ms(self.block_time_max_lead),
+            head_window: std::time::Duration::from_secs(self.block_time_head_window)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -102,6 +164,10 @@ mod tests {
     use super::Cli;
 
     fn parse(extra: &[&str]) -> Cli {
+        parse_kind("evm", extra)
+    }
+
+    fn parse_kind(kind: &str, extra: &[&str]) -> Cli {
         let base = [
             "sqd-archive",
             "--src",
@@ -109,7 +175,7 @@ mod tests {
             "--dest",
             "/tmp/x",
             "--network-kind",
-            "evm"
+            kind
         ];
         Cli::try_parse_from(base.iter().chain(extra)).unwrap()
     }
@@ -138,5 +204,78 @@ mod tests {
         assert_eq!(cli.s3_min_upload_rate, 512 * 1024);
         assert_eq!(cli.s3_max_attempts, 5);
         assert_eq!(cli.stall_timeout, 3 * 3600);
+    }
+
+    #[test]
+    fn block_time_checks_flag_by_default_with_per_kind_defaults() {
+        use std::time::Duration;
+
+        use crate::block_time::{CheckMode, Config};
+
+        let config = |kind: &str| parse_kind(kind, &[]).block_time_config();
+        let common = Config {
+            strict: false,
+            order: CheckMode::Full,
+            max_step_back_ms: 0,
+            wall_clock: CheckMode::Full,
+            max_lag_ms: 1_200_000,
+            max_lead_ms: 300_000,
+            head_window: Duration::from_secs(900)
+        };
+        for kind in ["evm", "tron", "hyperliquid-fills", "hyperliquid-replica-cmds"] {
+            assert_eq!(config(kind), common, "{kind}");
+        }
+        assert_eq!(
+            config("solana"),
+            Config {
+                order: CheckMode::FlagOnly,
+                max_step_back_ms: 60_000,
+                ..common.clone()
+            }
+        );
+        assert_eq!(
+            config("bitcoin"),
+            Config {
+                order: CheckMode::FlagOnly,
+                max_step_back_ms: 7_200_000,
+                wall_clock: CheckMode::Off,
+                ..common.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn block_time_options_override_the_kind_defaults() {
+        use std::time::Duration;
+
+        use crate::block_time::CheckMode;
+
+        let args = [
+            "--block-time-strict",
+            "--block-time-order",
+            "full",
+            "--block-time-max-step-back",
+            "5",
+            "--block-time-wall-clock",
+            "flag-only",
+            "--block-time-max-lag",
+            "60",
+            "--block-time-max-lead",
+            "10",
+            "--block-time-head-window",
+            "30"
+        ];
+        let config = parse_kind("bitcoin", &args).block_time_config();
+        assert!(config.strict);
+        assert_eq!(config.order, CheckMode::Full);
+        assert_eq!(config.max_step_back_ms, 5_000);
+        assert_eq!(config.wall_clock, CheckMode::FlagOnly);
+        assert_eq!(config.max_lag_ms, 60_000);
+        assert_eq!(config.max_lead_ms, 10_000);
+        assert_eq!(config.head_window, Duration::from_secs(30));
+        assert_eq!(
+            parse(&["--block-time-order", "off"]).block_time_config().order,
+            CheckMode::Off
+        );
     }
 }

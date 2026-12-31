@@ -1,4 +1,5 @@
 mod archive;
+mod block_time;
 mod chunk_writer;
 mod cli;
 mod fs;
