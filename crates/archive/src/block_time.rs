@@ -23,14 +23,17 @@
 //! ## Following the head
 //!
 //! The source does not report its head, so the writer judges from the pace of what it receives:
-//! it follows the head when the chain time it receives advances no faster than the time it spends
-//! waiting for blocks ([`MAX_PACE`]), measured over a window of `head_window` of waiting, with no
-//! single wait taking more than half of it. A source at its head cannot deliver chain time faster
+//! it follows the head when the chain time it receives advances about as fast as the time it
+//! spends waiting for blocks (a pace from [`MIN_PACE`] to [`MAX_PACE`]; below that it keeps its
+//! last verdict), measured over a window of `head_window` of waiting, with no single wait taking
+//! more than half of it. A source at its head cannot deliver chain time faster
 //! than the chain makes it, while one serving history must, or it would never catch up. The pace
 //! is the same whatever the offset of the source's clock, so a source that shifts every block by
 //! the same amount cannot hide behind it, and the wait excludes the writer's own work (encoding,
 //! uploads). The longest-wait bound keeps a pause in the middle of history (an outage, a slow
-//! source) from passing for a quiet head. A chain whose blocks come further apart than half the
+//! source) from passing for a quiet head. A lagging source that catches up slower than
+//! [`MAX_PACE`] looks the same as a source at the head, so its lag is checked against the
+//! tolerance. A chain whose blocks come further apart than half the
 //! window (Bitcoin) or a source that delivers in batches that far apart never counts as
 //! following, so the wall clock check does not run there; `sqd_writer_following_head` shows when
 //! it does.
@@ -44,7 +47,13 @@ use crate::{cli::NetworkKind, metrics};
 /// The fastest pace, in chain time received per unit of time spent waiting, at which the writer
 /// still counts as following the head. At the head it stays close to 1; it goes above while a
 /// lagging source catches up, and far above while history is written.
-pub const MAX_PACE: f64 = 1.5;
+pub const MAX_PACE: f64 = 1.25;
+
+/// Below this pace the writer keeps its last verdict on following the head. A pace this slow (or
+/// negative) means the source is falling behind or its block times jumped back: neither tells
+/// whether it is at the head, so a writer at the head stays there and catches a clock moved
+/// back at once, and one writing history does not start comparing it with the wall clock.
+pub const MIN_PACE: f64 = 0.5;
 
 /// The least wait between two points kept to measure the pace. Bounds the memory to about one
 /// point per second of the window.
@@ -170,7 +179,8 @@ struct Point {
 struct HeadTracker {
     window: Duration,
     waited: Duration,
-    points: VecDeque<Point>
+    points: VecDeque<Point>,
+    following: bool
 }
 
 impl HeadTracker {
@@ -178,7 +188,8 @@ impl HeadTracker {
         Self {
             window,
             waited: Duration::ZERO,
-            points: VecDeque::new()
+            points: VecDeque::new(),
+            following: false
         }
     }
 
@@ -189,7 +200,9 @@ impl HeadTracker {
         if let Some(last) = self.points.back_mut() {
             last.longest_wait = last.longest_wait.max(wait);
         }
-        let Some(time_ms) = time_ms else { return false };
+        let Some(time_ms) = time_ms else {
+            return false;
+        };
 
         let due = self
             .points
@@ -209,12 +222,18 @@ impl HeadTracker {
 
         let first = &self.points[0];
         let span = self.waited - first.waited;
-        if span.is_zero() || span < self.window {
+        let longest_wait = self.points.iter().map(|p| p.longest_wait).max().unwrap_or_default();
+        if span.is_zero() || span < self.window || longest_wait * 2 > span {
+            self.following = false;
             return false;
         }
-        let longest_wait = self.points.iter().map(|p| p.longest_wait).max().unwrap_or_default();
-        let chain_ms = time_ms.saturating_sub(first.time_ms) as f64;
-        chain_ms <= MAX_PACE * span.as_millis() as f64 && longest_wait * 2 <= span
+        let pace = time_ms.saturating_sub(first.time_ms) as f64 / span.as_millis() as f64;
+        if pace > MAX_PACE {
+            self.following = false;
+        } else if pace >= MIN_PACE {
+            self.following = true;
+        }
+        self.following
     }
 }
 
@@ -632,6 +651,60 @@ mod tests {
         });
         assert!(v.iter().all(|v| !v.following_head));
         assert_eq!(kinds(&v), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_source_catching_up_just_above_the_pace_bound_is_not_following() {
+        let window = Duration::from_secs(60);
+        let mut c = checks(Config {
+            head_window: window,
+            ..config()
+        });
+        // an hour behind, coming at 1.3 times the chain's pace
+        let v = feed(&mut c, 0, 1000, T0 - 60 * MIN, 1300, Duration::from_secs(1), |t| {
+            t + 60 * MIN
+        });
+        assert!(v.iter().all(|v| !v.following_head));
+        assert_eq!(kinds(&v), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_backward_jump_in_history_does_not_make_it_follow() {
+        let window = Duration::from_secs(60);
+        let mut c = checks(Config {
+            head_window: window,
+            order: CheckMode::Off,
+            ..config()
+        });
+        // a day behind, at 5 times the chain's pace; then the times jump 3 h back
+        let start = T0 - 24 * 60 * MIN;
+        let mut v = feed(&mut c, 0, 200, start, 5 * SEC, Duration::from_secs(1), |_| T0);
+        v.extend(feed(
+            &mut c,
+            200,
+            200,
+            start + 200 * 5 * SEC - 180 * MIN,
+            5 * SEC,
+            Duration::from_secs(1),
+            |_| T0
+        ));
+        assert!(v.iter().all(|v| !v.following_head));
+        assert_eq!(kinds(&v), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_source_falling_behind_keeps_the_last_verdict() {
+        let window = Duration::from_secs(30);
+        let mut c = checks(Config {
+            head_window: window,
+            ..config()
+        });
+        let v = feed(&mut c, 0, 60, T0, SEC, Duration::from_secs(1), |t| t);
+        assert!(v.last().unwrap().following_head);
+        // the source slows to a third of the chain's pace: still at the head as far as the writer
+        // can tell
+        let v = feed(&mut c, 60, 60, T0 + 60 * SEC, SEC, Duration::from_secs(3), |t| t);
+        assert!(v.iter().all(|v| v.following_head));
     }
 
     // --- wall clock ---

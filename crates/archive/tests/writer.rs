@@ -703,7 +703,7 @@ async fn history_is_never_checked_against_the_wall_clock() {
 /// Spawns a writer on a source at the head making a block every 100 ms, each `line`
 fn spawn_at_head(s3: std::net::SocketAddr, ingest: std::net::SocketAddr, port: u16, extra: &[&str]) -> Writer {
     let port_arg = port.to_string();
-    let mut args = vec!["--prom-port", &port_arg, "--block-time-head-window", "4"];
+    let mut args = vec!["--prom-port", &port_arg, "--block-time-head-window", "8"];
     args.extend_from_slice(extra);
     Writer::spawn_with(s3, ingest, 0, None, &args)
 }
